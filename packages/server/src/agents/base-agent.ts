@@ -1,12 +1,16 @@
+import { recordTime, trackInvestigation } from "../llm/local-timing.js";
+import { abortAfter, retryDelay } from "../lib/fetch-retry.js";
 import { checkedIssueReport } from "../tools/issue-review.js";
 import { clientStream, clientMessages } from "../lib/public-messages.js";
 import { anchorReads } from "../tools/diagnostic-reads.js";
 import { streamText, convertToModelMessages, hasToolCall, isStepCount, createUIMessageStream, toUIMessageStream, type UIMessage, type ModelMessage, type ToolSet, isTextUIPart } from "ai";
 import { and, eq, sql } from "drizzle-orm";
 import { CLIENT_TOOL_NAMES, DEFAULT_SESSION_TITLE, cardRejected, findingSchema, TOOL_NAMES, unixNow, splitAtAnalysis, findingFromMessages, findingMarkdown, turnStart, type AfterCompleteParams, type TokenUsage } from "@tracer-sh/shared";
-import { chatSessions } from "../db/schema.js";
+import { chatFiles, chatSessions } from "../db/schema.js";
 import { sessionChanged } from "../lib/session-events.js";
-import { decodeMessages, encodeMessages } from "../lib/messages-codec.js";
+import { separateFiles, originals as originalFiles } from "../lib/chat-files.js";
+import { runInTransaction } from "../db/driver.js";
+import { decodeMessages, turnEncoder } from "../lib/messages-codec.js";
 import { resolveModel, type ProviderOptions } from "../llm/resolve.js";
 import { extractUsage, recordEachCall } from "../llm/usage.js";
 import { StreamBroadcaster } from "../lib/stream-broadcaster.js";
@@ -16,12 +20,13 @@ import { stampSentTime, withPromptCaching, withSentTimes } from "../llm/prompt-c
 import { ASK_USER_PROMPT, BASE_PROMPT, buildNoProviderPrompt, EVIDENCE_GROUNDING, PLAIN_LANGUAGE } from "../lib/shared-prompts.js";
 import { CONFIG, DEFAULTS } from "../config.js";
 import { isTransientError } from "../lib/transient.js";
+import { observationStore } from "../lib/observations.js";
 import { createToolGate } from "../tools/tool-gate.js";
 import { DIAGNOSIS, diagnosticText } from "../lib/diagnosis.js";
 import { NON_QUERY_TOOLS } from "../tools/grounding.js";
 import { ANALYSIS_TOOL_NAME, createBeginAnalysisTool } from "../tools/analysis-tool.js";
 import { drainSteer, newSteerState } from "./steer.js";
-import { harnessNote, questionIndex, reviewDismissal, diagnosticOnly, reviewConclusion, reviewSummary, type JudgeThread } from "./utility/review.js";
+import { userFiles, harnessNote, questionIndex, reviewDismissal, diagnosticOnly, reviewConclusion, reviewSummary, type JudgeThread } from "./utility/review.js";
 import { reportFindingTool } from "../tools/finding-tool.js";
 import { dismissAlertTool, isSlackSummaryTool, reportAlertSummaryTool } from "../monitors/alert-summary.js";
 import { readResultTool } from "../tools/read-result-tool.js";
@@ -85,18 +90,19 @@ export async function loadSessionMessages(
   db: Context["db"],
   sessionId: string,
   newMessage?: UIMessage,
-): Promise<{ messages: UIMessage[]; summary: string | null; summaryUpTo: number | null }> {
+): Promise<{ messages: UIMessage[]; kind: string | null; summary: string | null; summaryUpTo: number | null }> {
   const existing = await db.select().from(chatSessions).where(eq(chatSessions.id, sessionId)).get();
   let previous: UIMessage[] = [];
   if (existing) {
     try {
       previous = decodeMessages(existing.messages);
     } catch {
-      console.warn(`[chat] Corrupted session ${sessionId}, starting fresh`);
+      throw new Error("Saved messages are unreadable. The session was left unchanged.");
     }
   }
   return {
     messages: [...sanitizeMessages(previous), ...(newMessage ? [newMessage] : [])],
+    kind: existing?.kind ?? null,
     summary: existing?.summary ?? null,
     summaryUpTo: existing?.summaryUpTo ?? null,
   };
@@ -111,12 +117,14 @@ export interface ChatAgentConfig {
   summary?: string | null;
   summaryUpTo?: number | null;
   context: Context;
-  collectTools: (sessionId: string) => Promise<{
+  collectTools: (sessionId: string, turn?: { timeZone: string; firstQuestion: string }) => Promise<{
     tools: Record<string, unknown> | undefined;
     systemPrompt?: string;
     promptFragments?: string[];
     maxSteps?: number;
     providerTypes?: string[];
+    toolProviders?: Map<string, object>;
+    takeReady?: () => { tools: Record<string, unknown>; hints: string[] };
     afterComplete?: (params: AfterCompleteParams) => void;
   }>;
   sessionTitle: (messages: UIMessage[]) => string;
@@ -138,7 +146,7 @@ export interface ChatAgentConfig {
  * DB update runs first so clients refetching after broadcaster.finish() see status="done".
  */
 async function finalizeSession(sessionId: string, context: Context, broadcaster: StreamBroadcaster): Promise<void> {
-  if (!context.activeStreams.has(sessionId)) return;
+  if (context.activeStreams.get(sessionId)?.broadcaster !== broadcaster) return;
   const markDone = () => context.db
     .update(chatSessions)
     .set({ status: "done", updatedAt: unixNow() })
@@ -152,7 +160,7 @@ async function finalizeSession(sessionId: string, context: Context, broadcaster:
   } finally {
     sessionChanged(sessionId);
     broadcaster.finish();
-    context.activeStreams.delete(sessionId);
+    if (context.activeStreams.get(sessionId)?.broadcaster === broadcaster) context.activeStreams.delete(sessionId);
   }
 }
 
@@ -218,6 +226,9 @@ export function owesFinding(toolNames: string[]): boolean {
 /** The model cannot see its step count, so a deep investigation would spend the budget before its analysis and review. */
 export function budgetNote(stepNumber: number, maxSteps: number, toolNames: string[], requireFinding: boolean): string | undefined {
   if (!owesFinding(toolNames)) return undefined;
+  if (!maxSteps) return stepNumber > 0 && stepNumber % 100 === 0
+    ? "Review progress. Continue useful checks, avoid repeating failed reads, and publish once the material questions are answered."
+    : undefined;
   const reserve = Math.ceil(maxSteps / 10);
   if (stepNumber === maxSteps - 1) {
     return requireFinding
@@ -232,7 +243,7 @@ export function budgetNote(stepNumber: number, maxSteps: number, toolNames: stri
 
 /** A finished reply that still owes its finding card, and the follow-up work that waits for it. The repair pass collects fresh tools, so the first pass's `afterComplete` keeps the queries it gathered. */
 type Owed = { messages: UIMessage[]; finish: () => void; afterComplete?: (params: AfterCompleteParams) => void };
-type AttemptResult = { error?: string; transient?: boolean; checkpoint?: UIMessage[]; owed?: Owed };
+type AttemptResult = { retryAfter?: string; error?: string; transient?: boolean; checkpoint?: UIMessage[]; owed?: Owed };
 
 /** Resolves after `ms`, or at once when `signal` aborts. */
 function delay(ms: number, signal: AbortSignal): Promise<void> {
@@ -250,6 +261,8 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 
 /** What stays the same across the attempts of one run. */
 interface RunConfig {
+  encode: Awaited<ReturnType<typeof turnEncoder>>;
+  timeZone: string;
   sessionId: string;
   context: Context;
   broadcaster: StreamBroadcaster;
@@ -286,25 +299,46 @@ async function processLLMStream(
   { history: messages, final, budgetFrom, repair }: AttemptOptions,
 ): Promise<AttemptResult> {
   const { sessionId, context, broadcaster, serverAbort, collectTools, sessionTitle, model, provider, modelId, providerOptions, compaction, requireFinding } = run;
-  const collected = await collectTools(sessionId);
+  broadcaster.phase("Connecting to data sources");
+  const timeZone = run.timeZone;
+  const firstQuestion = messages.find(m => m.role === "user")?.parts.filter(isTextUIPart).map(p => p.text).join(" ") ?? "";
+  const began = performance.now();
+  const setup = abortAfter(serverAbort.signal, undefined, "Stopped");
+  const collected = await Promise.race([collectTools(sessionId, { timeZone, firstQuestion }), setup.stopped]).finally(setup.clear);
+  if (serverAbort.signal.aborted) return {};
+  recordTime(context.db, sessionId, "setup", performance.now() - began);
   // One gate per attempt: it holds the tool calls of a step to the read limit and runs writes alone.
   // The run's own model reviews the conclusion; swap the tool before gating so it stays a gated write.
   let lastStep = false;
-  const gate = createToolGate();
-  const timeZone = await getTimezone(context.db);
+  let failedBatch = "", repeats = 0;
+  broadcaster.phase("");
+  const allowed = new Set(collected.toolProviders?.keys());
+  const saved = observationStore(context.db, sessionId, allowed, messages);
+  const actions = messages.slice(turnStart(messages)).flatMap(m => m.parts).filter(p =>
+    (p.type === "tool-set_timer" || p.type === "tool-report_issue_status") && p.state === "output-available" && p.output && typeof p.output === "object" && !("error" in p.output));
+  const gate = createToolGate(undefined, collected.toolProviders, saved, (phase, ms) => recordTime(context.db, sessionId, phase, ms),
+    { turn: messages[turnStart(messages) - 1]?.id || String(run.referenceTime), position: actions.length });
   const collectedTools = collected.tools && anchorReads(collected.tools, run.referenceTime, timeZone);
   // The original text of each result cut from the model input, for read_result and the reviewers.
   const originals = new Map<string, string>();
+  // Reviews still run independently. Reuse only the restored evidence for this exact step.
+  let prepared: { input: ModelMessage[]; restored: ModelMessage[] } | undefined;
+  function reviewContext(input: ModelMessage[]) {
+    broadcaster.phase("Verifying evidence");
+    if (prepared?.input !== input) prepared = { input, restored: restoreContext(input, originals) };
+    return prepared.restored;
+  }
   const secondOpinion: JudgeThread = { messages: [], transcript: "" };
   const finalReview: JudgeThread = { messages: [], transcript: "" };
   const interactive = collectedTools && TOOL_NAMES.ASK_USER in collectedTools;
   const checkAnswers = collectedTools && (interactive || ANALYSIS_TOOL_NAME in collectedTools);
+  const evidenceReader = readResultTool(originals, saved);
   const reviewAnswer = (proposal: string, msgs: ModelMessage[], signal?: AbortSignal, thread?: JudgeThread) =>
-    reviewConclusion(context.db, sessionId, model, modelId, proposal, restoreContext(msgs, originals),
-      signal, providerOptions, questionStart, Object.keys(collectedTools ?? {}), gate.stepReads(), thread);
+    reviewConclusion(context.db, sessionId, model, modelId, proposal, reviewContext(msgs),
+      signal, providerOptions, questionStart, Object.keys(collectedTools ?? {}), gate.stepReads(), thread, evidenceReader);
   const reviewed = collectedTools && {
     ...collectedTools,
-    [READ_RESULT_TOOL]: readResultTool(originals),
+    [READ_RESULT_TOOL]: evidenceReader,
     ...(ANALYSIS_TOOL_NAME in collectedTools && {
       [ANALYSIS_TOOL_NAME]: createBeginAnalysisTool((proposal, msgs, signal) =>
         reviewAnswer(proposal, msgs, signal, secondOpinion)),
@@ -320,8 +354,8 @@ async function processLLMStream(
     }),
     ...("report_issue_status" in collectedTools && {
       report_issue_status: checkedIssueReport(collectedTools.report_issue_status as ToolSet[string], (report, msgs, signal) =>
-        reviewSummary(context.db, sessionId, model, modelId, report, restoreContext(msgs, originals),
-          signal, providerOptions, questionStart, gate.stepReads()))
+        reviewSummary(context.db, sessionId, model, modelId, report, reviewContext(msgs),
+          signal, providerOptions, questionStart, gate.stepReads(), evidenceReader))
     }),
     ...("dismiss_alert" in collectedTools && {
       dismiss_alert: dismissAlertTool((reason, msgs, signal) =>
@@ -331,11 +365,11 @@ async function processLLMStream(
           model,
           modelId,
           reason,
-          restoreContext(msgs, originals),
+          reviewContext(msgs),
           signal,
           providerOptions,
           questionStart,
-          gate.stepReads(),
+          gate.stepReads(), evidenceReader,
         ),
       ),
     }),
@@ -349,11 +383,11 @@ async function processLLMStream(
             model,
             modelId,
             summary,
-            restoreContext(msgs, originals),
+            reviewContext(msgs),
             signal,
             providerOptions,
             questionStart,
-            gate.stepReads(),
+            gate.stepReads(), evidenceReader,
           ),
         () => questionStart,
         () => lastStep,
@@ -402,11 +436,11 @@ async function processLLMStream(
   // need the private review feedback. Avoid resurrecting earlier drafts.
   if (checkAnswers) {
     const start = turnStart(modelInput);
-    if (start > 0) modelInput = [...clientMessages(modelInput.slice(0, start)), ...modelInput.slice(start)];
+    if (start > 0) modelInput = [...clientMessages(modelInput.slice(0, start), { forModel: true }), ...modelInput.slice(start)];
   }
 
   // Clock time rides on user turns, not the system prompt, so the prompt stays cacheable.
-  const modelMessages = await convertToModelMessages(withSentTimes(modelInput), {
+  const modelMessages = await convertToModelMessages(withSentTimes(await originalFiles(context.db, sessionId, modelInput), !!checkAnswers), {
     tools: tools as ToolSet | undefined,
     convertDataPart: () => undefined,
   });
@@ -421,7 +455,7 @@ async function processLLMStream(
       : buildNoProviderPrompt();
   }
 
-  systemPrompt += "\n\n" + await getCurrentDateBlock(context.db, collected.providerTypes);
+  systemPrompt += "\n\n" + await getCurrentDateBlock(context.db, collected.providerTypes, timeZone, run.referenceTime);
 
   if (tools && TOOL_NAMES.ASK_USER in tools) systemPrompt += "\n\n" + ASK_USER_PROMPT;
 
@@ -430,7 +464,7 @@ async function processLLMStream(
   }
 
   if (summaryForPrompt) {
-    systemPrompt += `\n\n## Earlier conversation summary\nThe earlier part of this conversation was compacted to save context. The summary below replaces those messages: the work it describes is already done — do NOT redo it. Reuse its identifiers and queries. Its numbers are second-hand: re-run the query before you quote a number in a finding card. Its conclusions are earlier claims: keep them while the data agrees, and test them again when a new result contradicts them.\n\n${fence("conversation_summary", summaryForPrompt)}`;
+    systemPrompt += `\n\n## Earlier conversation summary\nThe earlier part of this conversation was compacted to save context. The summary below replaces those messages: the work it describes is already done — do NOT redo it. Reuse its identifiers and queries. Its numbers are second-hand. Call read_result without an ID to list original observations, or make a fresh read when current evidence is needed. Its conclusions are earlier claims: keep them while the data agrees, and test them again when a new result contradicts them.\n\n${fence("conversation_summary", summaryForPrompt)}`;
   }
 
   const questionStart = questionIndex(modelInput, modelMessages);
@@ -446,14 +480,14 @@ async function processLLMStream(
   if (collectedTools?.set_timer && !requireFinding) systemPrompt += `
 When asked to investigate and recheck later, first publish the answer with report_finding. Wait for its successful result, then call set_timer in the next step for the requested follow-ups. For a timer-only request or cancellation, call set_timer directly. The app displays the receipt. End the turn when the request is complete.`;
   if (checkAnswers) systemPrompt += `
-Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publish system observations through report_finding.`;
+Use the fixed as-of time attached to this turn. Publish system observations through report_finding.`;
   const cached = withPromptCaching(provider, systemPrompt, providerOptions);
   const maxSteps = collected.maxSteps ?? DEFAULTS.directModeMaxSteps;
   // The repair pass only adds the card, so nothing follows it.
   const lastMessage = messages.at(-1);
   const replySteps = lastMessage?.role === "assistant" ? lastMessage.parts.filter((p) => p.type === "step-start").length : 0;
   const spent = Math.max(0, replySteps - budgetFrom);
-  const stepLimit = Math.max(1, maxSteps - spent);
+  const stepLimit = maxSteps > 0 ? Math.max(1, maxSteps - spent) : Infinity;
   const canReport = tools !== undefined && TOOL_NAMES.FINDING in tools;
   // Anthropic extended thinking rejects a forced tool choice; activeTools alone still works.
   const mayForceTool = provider !== "anthropic" || !providerOptions?.anthropic?.thinking;
@@ -477,15 +511,33 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
   const result = streamText({
     model,
     temperature: 0,
+    maxRetries: 0, // The run retries transient failures from its last checkpoint.
     instructions: cached.instructions,
     messages: modelMessages,
     tools: tools as Parameters<typeof streamText>[0]["tools"],
     // Publishing an answer can leave requested work for the agent. Only the card-only repair pass ends there.
-    stopWhen: tools ? [isStepCount(stepLimit), hasToolCall(TOOL_NAMES.ASK_USER), ...(repair ? [cardShown] : [])] : undefined,
+    stopWhen: tools ? [...(Number.isFinite(stepLimit) ? [isStepCount(stepLimit)] : []), hasToolCall(TOOL_NAMES.ASK_USER), ...(repair ? [cardShown] : [])] : undefined,
     prepareStep: async ({ stepNumber, steps, messages: carried }) => {
+      // Identical unsuccessful work can loop even with a healthy connection.
+      const last = steps.at(-1);
+      const failed = last?.toolResults.length && last.toolResults.every(r =>
+        r.output && typeof r.output === "object" && ("error" in r.output || ("recorded" in r.output && r.output.recorded === false)));
+      const fingerprint = failed ? JSON.stringify(last.toolResults.map(r => [r.toolName, r.input, r.output])) : "";
+      repeats = fingerprint && fingerprint === failedBatch ? repeats + 1 : 0;
+      failedBatch = fingerprint;
+      if (repeats >= 2) throw Object.assign(new Error("The same request keeps failing without new evidence. Resume to continue from the saved results."), { name: "NoProgressError" });
       gate.startStep();
       // Masking is idempotent and the returned messages carry forward, so each step masks only what the watermark newly passed.
-      const stepMessages = maskContext(carried, questionStart, originals);
+      prepared = undefined;
+      let stepMessages = maskContext(carried, questionStart, originals);
+      const ready = collected.takeReady?.();
+      if (ready && tools && collectedTools && Object.keys(ready.tools).length) {
+        const added = anchorReads(ready.tools, run.referenceTime, timeZone);
+        for (const name of Object.keys(added)) allowed.add(name);
+        Object.assign(collectedTools, added);
+        Object.assign(tools, gate(added));
+        stepMessages = [...stepMessages, harnessNote("Additional read tools available: " + Object.keys(added).join(", ") + "\n" + ready.hints.join("\n"))];
+      }
       const step = spent + stepNumber;
       // The returned messages carry forward to later steps.
       // A step adds one step-start part to the reply, so the step number counts the boundaries; a continued reply already holds some.
@@ -517,7 +569,6 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
   let failure: unknown;
   let streamError: unknown;
   let errorSent = false;
-  let runaway: Error | undefined;
   let stall: Error | undefined;
   let saveFailure: unknown;
   let checkpoint: UIMessage[] | undefined;
@@ -529,8 +580,13 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
   let readDone!: () => void;
   const readEnd = new Promise<void>((r) => { readDone = r; });
 
+  const reviewText = async (text: string) => {
+    broadcaster.phase("Verifying response");
+    try { return await diagnosticOnly(context.db, sessionId, model, modelId, text, attemptAbort.signal, providerOptions, userFiles(modelMessages.slice(Math.max(0, questionStart)))); }
+    finally { broadcaster.phase(""); }
+  };
   const modelStream = toUIMessageStream({
-    stream: result.stream.pipeThrough(diagnosticText(checkAnswers ? text => diagnosticOnly(context.db, sessionId, model, modelId, text, attemptAbort.signal, providerOptions) : undefined, !!checkAnswers && canReport, owesFinding(turnToolNames(messages)))),
+    stream: result.stream.pipeThrough(diagnosticText(checkAnswers ? reviewText : undefined, !!checkAnswers && canReport, owesFinding(turnToolNames(messages)))),
     tools: tools as ToolSet | undefined,
     sendStart: false,
     originalMessages: messages,
@@ -540,11 +596,11 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
     },
     onEnd: ({ messages: updatedMessages, outcome, finishReason }) => {
       // A mid-stream model error still ends with "finish", so only its finish reason shows the failure.
-      const failed = stall !== undefined || runaway !== undefined || outcome.status === "failed" || finishReason === "error";
+      const failed = stall !== undefined || outcome.status === "failed" || finishReason === "error";
       if (failed) {
-        failure = stall ?? runaway ?? (outcome.status === "failed" ? outcome.error : undefined) ?? streamError ?? new Error("The model stream failed");
-        // A re-run continues from the last saved step, so an attempt that will be re-run saves no more. The reasoning cap is not re-run.
-        if (!final && runaway === undefined && isTransientError(failure)) {
+        failure = stall ?? (outcome.status === "failed" ? outcome.error : undefined) ?? streamError ?? new Error("The model stream failed");
+        // A re-run continues from the last saved step, so an attempt that will be re-run saves no more.
+        if (!final && isTransientError(failure)) {
           resolveFinish();
           return;
         }
@@ -554,13 +610,16 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
       (async () => {
         try {
           await readEnd;
+          broadcaster.phase("Saving investigation");
           await stepSave;
+          if (settled || context.activeStreams.get(sessionId)?.broadcaster !== broadcaster) return;
           // Usage rejects when the run was stopped or failed; the reply is still worth saving.
           let chatUsage: TokenUsage | undefined;
           try {
             chatUsage = extractUsage(await result.usage, modelId);
           } catch { /* no usage to record */ }
 
+          if (settled || context.activeStreams.get(sessionId)?.broadcaster !== broadcaster) return;
           let toSave = updatedMessages;
           if (failed) {
             // A re-run continues the saved reply, so the last message can be that reply with no new parts.
@@ -570,7 +629,7 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
               // A message a step already saw stays in the history.
               toSave = steer?.steered.length ? [...messages] : messages;
             } else {
-              const metadata = { ...(reply.metadata as object | undefined), error: runaway ? runaway.message : failureNote(failure) };
+              const metadata = { ...(reply.metadata as object | undefined), error: failureNote(failure) };
               toSave = [...updatedMessages.slice(0, -1), { ...reply, metadata }];
             }
           }
@@ -595,28 +654,18 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
           const investigation = !!checkAnswers;
           const owesCard = !settled && !failed && !serverAbort.signal.aborted && canReport && (requireFinding || investigation) && !repair && owesFinding(names);
           const now = unixNow();
-          const packed = encodeMessages([...enrichedMessages, ...(steer?.steered ?? [])]);
+          const saving = performance.now();
+          const packed = await run.encode([...enrichedMessages, ...(steer?.steered ?? [])]);
 
-          await context.db
-            .insert(chatSessions)
-            .values({
-              id: sessionId,
-              title,
-              messages: packed,
-              status: owesCard ? "streaming" : "done",
-              createdAt: now,
-              updatedAt: now,
-            })
-            .onConflictDoUpdate({
-              target: chatSessions.id,
-              set: {
-                title: sql`CASE WHEN ${chatSessions.title} = ${DEFAULT_SESSION_TITLE} THEN ${title} ELSE ${chatSessions.title} END`,
-                messages: packed,
-                ...(owesCard ? {} : { status: sql`CASE WHEN ${chatSessions.status} = 'idle' THEN 'idle' ELSE 'done' END` }),
-                updatedAt: now,
-              },
-            })
-            .run();
+          if (settled || context.activeStreams.get(sessionId)?.broadcaster !== broadcaster) return;
+          const written = await context.db.update(chatSessions).set({
+            title: sql`CASE WHEN ${chatSessions.title} = ${DEFAULT_SESSION_TITLE} THEN ${title} ELSE ${chatSessions.title} END`,
+            messages: packed,
+            ...(owesCard ? {} : { status: sql`CASE WHEN ${chatSessions.status} = 'idle' THEN 'idle' ELSE 'done' END` }),
+            updatedAt: now,
+          }).where(eq(chatSessions.id, sessionId)).returning({ id: chatSessions.id }).get();
+          recordTime(context.db, sessionId, "save", performance.now() - saving);
+          if (!written || settled || context.activeStreams.get(sessionId)?.broadcaster !== broadcaster) return;
           sessionChanged(sessionId);
 
           const afterComplete = repair?.afterComplete ?? collected.afterComplete;
@@ -643,11 +692,6 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
             // The repair pass runs next and follow-up work waits for its reply; a save that outlived the wait below gets no repair pass.
             if (owesCard && !settled) owed = { messages: enrichedMessages, finish, afterComplete: collected.afterComplete };
             else {
-              // The wait gave up during the write above. Once finalizeSession has run, nothing else ends "streaming".
-              if (owesCard && !context.activeStreams.has(sessionId)) {
-                await context.db.update(chatSessions).set({ status: "done" }).where(eq(chatSessions.id, sessionId)).run();
-                sessionChanged(sessionId);
-              }
               finish();
             }
           }
@@ -681,9 +725,11 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
       stepSaved = true;
       stepSave = (async () => {
         try {
+          const packed = await run.encode([...sanitizeMessages(stepMessages), ...(steer?.steered ?? [])]);
+          if (settled || context.activeStreams.get(sessionId)?.broadcaster !== broadcaster) return;
           await context.db
             .update(chatSessions)
-            .set({ messages: encodeMessages([...sanitizeMessages(stepMessages), ...(steer?.steered ?? [])]), updatedAt: unixNow() })
+            .set({ messages: packed, updatedAt: unixNow() })
             .where(eq(chatSessions.id, sessionId))
             .run();
         } catch (err) {
@@ -696,7 +742,6 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
 
   // This loop runs independently of any HTTP connection.
   const reader = uiStream.getReader();
-  let reasoningChars = 0; // per-step; code-level guard against runaway thinking loops
   // A dead connection (e.g. after the app was suspended) never errors; without this the run would hold its session for ever.
   // A running tool is silent by nature, so its time does not count.
   const runningTools = new Set<string>();
@@ -720,18 +765,13 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
       if (done) break;
       const v = value as Record<string, unknown>;
       if (typeof v.toolCallId === "string") {
-        if (v.type === "tool-input-available") runningTools.add(v.toolCallId);
-        else if (typeof v.type === "string" && /^tool-(output|input-error)/.test(v.type)) runningTools.delete(v.toolCallId);
-      }
-      if (v.type === "start-step") {
-        reasoningChars = 0;
-      } else if (v.type === "reasoning-delta" && typeof v.delta === "string") {
-        reasoningChars += v.delta.length;
-        if (reasoningChars > CONFIG.maxReasoningCharsPerStep) {
-          console.warn(`[chat] reasoning exceeded ${CONFIG.maxReasoningCharsPerStep} chars in one step — aborting ${sessionId}`);
-          runaway = new Error(`The model reasoned past ${CONFIG.maxReasoningCharsPerStep} characters in one step`);
-          serverAbort.abort();
-          break;
+        if (v.type === "tool-input-available") {
+          runningTools.add(v.toolCallId);
+          if (collected.toolProviders?.has(String(v.toolName))) broadcaster.phase("Reading data");
+        }
+        else if (typeof v.type === "string" && /^tool-(output|input-error)/.test(v.type) && !v.preliminary) {
+          runningTools.delete(v.toolCallId);
+          if (!runningTools.size) broadcaster.phase("");
         }
       }
       // A re-run follows a transient failure, so the client should not show this attempt's error.
@@ -762,14 +802,10 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
   // If the stream was aborted before onEnd could fire, use a timeout fallback.
   let timeoutId: ReturnType<typeof setTimeout>;
   const timeout = new Promise<void>((r) => { timeoutId = setTimeout(r, 5000); });
-  await Promise.race([finishPromise, timeout]);
+  const finished = await Promise.race([finishPromise.then(() => true), timeout.then(() => false)]);
+  if (!finished) saveFailure ??= new Error("The last save timed out. Only earlier checkpoints are available.");
   settled = true;
   clearTimeout(timeoutId!);
-  // The reasoning cap is the server's own stop, so the run failed; a stop by the user is not a failure.
-  if (runaway) {
-    broadcaster.emit({ type: "error", errorText: "An error occurred." });
-    return { error: runaway.message, transient: false };
-  }
   // A reply that could not be saved is lost, and the follow-up work never ran; a re-run would repeat the model work for the same save.
   if (saveFailure !== undefined && failure === undefined && !serverAbort.signal.aborted) {
     broadcaster.emit({ type: "error", errorText: "An error occurred." });
@@ -779,14 +815,23 @@ Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publis
   const transient = isTransientError(failure);
   // A dropped connection throws instead of sending an error part; clients need one to show Retry.
   if ((final || !transient) && !errorSent) broadcaster.emit({ type: "error", errorText: "An error occurred." });
-  return { error: errorText(failure), transient, checkpoint };
+  const headers = ((streamError ?? failure) as { responseHeaders?: Record<string, string> } | undefined)?.responseHeaders;
+  return { error: errorText(failure), transient, checkpoint, retryAfter: headers?.["retry-after"] };
 }
 
 export async function runChatAgent({
   sessionId, messages: incoming, summary, summaryUpTo, context, collectTools, sessionTitle, retryDelaysMs = [], onFailed, scope, resumed, requireFinding = false, referenceTime,
 }: ChatAgentConfig) {
-  const [timeText, resolved] = await Promise.all([getCurrentTimeText(context.db), resolveModel(context.db)]);
-  const messages = stampSentTime(incoming, timeText);
+  const [timeZone, resolved] = await Promise.all([getTimezone(context.db), resolveModel(context.db)]);
+  const timeText = await getCurrentTimeText(context.db, timeZone);
+  const stamped = stampSentTime(incoming, timeText);
+  const at = turnStart(stamped) - 1;
+  const origin = stamped[at];
+  const priorTime = (origin?.metadata as { referenceTime?: number } | undefined)?.referenceTime;
+  const fixed = referenceTime ?? (resumed && typeof priorTime === "number" && Number.isFinite(new Date(priorTime).valueOf()) ? priorTime : Date.now());
+  const timed = origin?.role === "user" ? stamped.map((m, i) => i !== at ? m :
+    { ...m, metadata: { ...(m.metadata as object), referenceTime: fixed } }) : stamped;
+  const { messages, files } = separateFiles(sessionId, timed);
   if ("error" in resolved) return { error: resolved.error };
   const { model, provider, modelId, providerOptions } = resolved;
 
@@ -800,10 +845,12 @@ export async function runChatAgent({
   const broadcaster = new StreamBroadcaster();
   context.activeStreams.set(sessionId, { broadcaster, controller: serverAbort, steer: newSteerState() });
 
+  let encode: Awaited<ReturnType<typeof turnEncoder>>;
   try {
     const now = unixNow();
-    const packed = encodeMessages(messages);
-    await context.db
+    encode = await turnEncoder(messages);
+    const packed = await encode(messages);
+    const save = async (db: Context["db"]) => db
       .insert(chatSessions)
       .values({
         id: sessionId,
@@ -822,18 +869,23 @@ export async function runChatAgent({
         set: { messages: packed, status: "streaming", runScope: scope ?? null, resumed: resumed ? 1 : 0, updatedAt: now, ...(resumed ? {} : { activeAt: now }) },
       })
       .run();
-
+    if (files.length) await runInTransaction(context.db, async tx => {
+      await save(tx);
+      for (const file of files) await tx.insert(chatFiles).values(file).run();
+    });
+    else await save(context.db);
   } catch (err) {
     broadcaster.finish();
-    context.activeStreams.delete(sessionId);
+    if (context.activeStreams.get(sessionId)?.broadcaster === broadcaster) context.activeStreams.delete(sessionId);
     throw err;
   }
   sessionChanged(sessionId);
 
+  const release = trackInvestigation(context.db);
   // Start LLM processing in background — completely decoupled from HTTP lifecycle.
   // If the HTTP response is cancelled (client navigates away), this continues running.
   // The session stays active between attempts, so nothing else starts a run on it.
-  const run: RunConfig = { referenceTime: referenceTime ?? Date.now(), sessionId, context, broadcaster, serverAbort, collectTools, sessionTitle, model, provider, modelId, providerOptions, compaction: { summary, summaryUpTo }, requireFinding };
+  const run: RunConfig = { encode, timeZone, referenceTime: fixed, sessionId, context, broadcaster, serverAbort, collectTools, sessionTitle, model, provider, modelId, providerOptions, compaction: { summary, summaryUpTo }, requireFinding };
   (async () => {
     // Each re-run continues from the last saved step of the attempts before it.
     let history = messages;
@@ -849,11 +901,15 @@ export async function runChatAgent({
     };
     for (let attempt = 0; ; attempt++) {
       const final = attempt >= retryDelaysMs.length;
-      const { error, transient, checkpoint, owed } = await processLLMStream(run, { history, final, budgetFrom }).catch(attemptFailed(final));
+      const started = performance.now();
+      const { error, transient, checkpoint, owed, retryAfter } = await processLLMStream(run, { history, final, budgetFrom }).catch(attemptFailed(final));
+      recordTime(context.db, sessionId, "attempt", performance.now() - started);
       if (error === undefined) {
         if (!owed) break;
         // One extra pass on the saved reply, never repeated.
+        const repairing = performance.now();
         const repaired = await processLLMStream(run, { history: owed.messages, final: false, budgetFrom: 0, repair: owed }).catch(attemptFailed(false));
+        recordTime(context.db, sessionId, "repair", performance.now() - repairing);
         if (repaired.error !== undefined) {
           console.warn(`[chat] Finding pass for ${sessionId} failed:`, repaired.error);
           // Clients drop what the failed pass streamed after the last saved step.
@@ -867,7 +923,10 @@ export async function runChatAgent({
       if (!final && transient) {
         broadcaster.rewind({ type: "reset-step" });
         console.warn(`[chat] Attempt ${attempt + 1} for ${sessionId} failed, retrying in ${retryDelaysMs[attempt] / 1000}s:`, error);
-        await delay(retryDelaysMs[attempt], serverAbort.signal);
+        broadcaster.phase("Waiting to retry");
+        const waiting = performance.now();
+        await delay(retryDelay(retryDelaysMs[attempt], retryAfter), serverAbort.signal);
+        recordTime(context.db, sessionId, "retry", performance.now() - waiting);
         // A user stop during the wait is not a failure.
         if (serverAbort.signal.aborted) break;
       }
@@ -880,6 +939,7 @@ export async function runChatAgent({
   })().catch((err) => {
     console.error(`[chat] Unhandled error in LLM processing for ${sessionId}:`, errorLine(err));
   }).finally(() => {
+    release();
     // After the DB write so clients reloading on "done" read the final messages.
     finalizeSession(sessionId, context, broadcaster).catch((err) => {
       console.error(`[chat] Failed to finalize ${sessionId}:`, err);

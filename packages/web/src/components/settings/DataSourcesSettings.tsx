@@ -1,5 +1,6 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { trpc } from "../../lib/trpc";
+import { useTRPC } from "../../lib/trpc";
 import { useGcpAuthStatus, useInvalidateProviders, useProviderPings } from "../../lib/hooks";
 import { ConnectionRow, Group, Section, SkeletonRows } from "./parts";
 import { PROVIDER_NOTES } from "./notes";
@@ -12,14 +13,15 @@ const DETAIL: Record<string, (c: Record<string, string>) => string> = {
 };
 
 export function DataSourcesSettings() {
+  const trpc = useTRPC();
   const invalidate = useInvalidateProviders();
-  const { data: configs, isLoading: configsLoading } = trpc.provider.getConfigs.useQuery();
-  const { data: types, isLoading: typesLoading } = trpc.provider.getRegisteredTypes.useQuery();
+  const { data: configs, isLoading: configsLoading } = useQuery(trpc.provider.getConfigs.queryOptions());
+  const { data: types, isLoading: typesLoading } = useQuery(trpc.provider.getRegisteredTypes.queryOptions());
   const { data: pings, isError: pingsFailed } = useProviderPings({ fresh: true });
   const auth = useGcpAuthStatus();
 
-  const saveConfig = trpc.provider.saveConfig.useMutation({ onSuccess: invalidate });
-  const removeConfig = trpc.provider.removeConfig.useMutation({ onSuccess: invalidate });
+  const saveConfig = useMutation(trpc.provider.saveConfig.mutationOptions({ onSuccess: invalidate }));
+  const removeConfig = useMutation(trpc.provider.removeConfig.mutationOptions({ onSuccess: invalidate }));
   const pending = saveConfig.isPending || removeConfig.isPending;
 
   return (

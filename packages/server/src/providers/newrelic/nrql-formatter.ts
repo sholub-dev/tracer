@@ -1,6 +1,6 @@
 // ── Deterministic NRQL → CSV formatter (token-efficient for LLM) ──
 
-import { MAX_ARRAY_ITEMS, MAX_RESULT_CHARS, clipCell, csvBlock } from "../../lib/result-format.js";
+import { MAX_ARRAY_ITEMS, MAX_RESULT_CHARS, clipCell, compactTable, csvBlock } from "../../lib/result-format.js";
 
 type Row = Record<string, unknown>;
 
@@ -10,16 +10,6 @@ const MAX_SERIES_POINTS = 400;
 const DEFAULT_FACET_LIMIT = 10;
 const DEFAULT_EVENT_LIMIT = 100;
 
-function fmtNum(v: number): string {
-  if (Number.isInteger(v) || !Number.isFinite(v)) return String(v);
-  const isInt = (s: string) => /^-?\d+$/.test(s);
-  let s = String(Number(v.toPrecision(4)));
-  // Rounding must not make a fraction look like a whole number.
-  if (isInt(s)) s = String(Number(v.toPrecision(6)));
-  if (isInt(s)) s = String(Number(v.toFixed(2)));
-  return s;
-}
-
 function fmtArray(a: unknown[], sep: string): string {
   const items = a.slice(0, MAX_ARRAY_ITEMS).map((x) => (x != null && typeof x === "object" ? JSON.stringify(x) : fmtVal(x)));
   return items.join(sep) + (a.length > MAX_ARRAY_ITEMS ? `${sep}… +${a.length - MAX_ARRAY_ITEMS} more` : "");
@@ -28,14 +18,14 @@ function fmtArray(a: unknown[], sep: string): string {
 function fmtVal(v: unknown): string {
   if (v === undefined) return "";
   if (v === null) return "null";
-  if (typeof v === "number") return fmtNum(v);
+  if (typeof v === "number") return String(v);
   if (Array.isArray(v)) return clipCell(fmtArray(v, "; "));
   if (typeof v === "object") return clipCell(JSON.stringify(v));
   return clipCell(String(v));
 }
 
 const cutNote = (shown: number, total: number) =>
-  `\n(Showing ${shown} of ${total} rows: the rest do not fit the ${MAX_RESULT_CHARS}-character result cap. To see them, narrow the WHERE clause, the window or the LIMIT, or aggregate.)`;
+  `\n(Showing ${shown} of ${total} rows: the rest do not fit the ${MAX_RESULT_CHARS}-character result cap. Use read_result for saved rows, or narrow the query.)`;
 
 const nrCsv = (headers: string[], rows: (string[] | string | (() => string[]))[], uncut = false) => csvBlock(headers, rows, { cut: cutNote, uncut });
 
@@ -168,7 +158,7 @@ function change(current: unknown, previous: unknown): string {
   if (typeof current === "number" && typeof previous === "number") {
     const diff = current - previous;
     const sign = diff > 0 ? "+" : "";
-    return previous === 0 ? `${sign}${fmtVal(diff)}` : `${sign}${fmtVal(diff)} (x${fmtVal(current / previous)})`;
+    return previous === 0 ? `${sign}${fmtVal(diff)}` : `${sign}${fmtVal(diff)} (x${Number((current / previous).toPrecision(4))})`;
   }
   // Object values (percentile, apdex): only when both periods hold the same members.
   const a = numbers(current, "");
@@ -208,6 +198,15 @@ function seriesTable(rows: Row[], keys: string[], facet: string | undefined, can
   for (const [id, idx] of sections) {
     if (facet) body.push(`${facet}: ${id}`);
     let date = "";
+    const clockSeconds = idx.map(i => {
+      const m = parsed[i];
+      return m ? Number(m[2].slice(0, 2)) * 3600 + Number(m[2].slice(3)) * 60 + Number(m[3]) : NaN;
+    });
+    let interval = Infinity;
+    for (let j = 1; j < idx.length; j++) {
+      const gap = clockSeconds[j] - clockSeconds[j - 1];
+      if (gap > 0) interval = Math.min(interval, gap);
+    }
     for (let a = 0; a < idx.length; ) {
       const i = idx[a];
       const m = parsed[i]!;
@@ -219,7 +218,9 @@ function seriesTable(rows: Row[], keys: string[], facet: string | undefined, can
       }
       if (m[1] !== date) body.push((date = m[1]));
       let z = a + 1;
-      while (canMerge && !m[5] && z < idx.length && parsed[idx[z]]![1] === date && !parsed[idx[z]]![5] && keys.every((k, j) => fmtVal(rows[idx[z]][k]) === vals[j])) z++;
+      while (canMerge && !m[5] && z < idx.length && parsed[idx[z]]![1] === date && !parsed[idx[z]]![5] && clockSeconds[z] - clockSeconds[z - 1] === interval &&
+        (typeof rows[idx[z - 1]].endTimeSeconds !== "string" || rows[idx[z - 1]].endTimeSeconds === rows[idx[z]].beginTimeSeconds) &&
+        keys.every(k => Object.is(rows[idx[z]][k], rows[i][k]) && Object.hasOwn(rows[i], k) === Object.hasOwn(rows[idx[z]], k))) z++;
       if (z - a >= 3) {
         runs = true;
         body.push([`${clock(m)}-${clock(parsed[idx[z - 1]]!)} (${z - a} buckets)`, ...vals]);
@@ -274,7 +275,7 @@ export function formatNrqlCsv(rows: Row[], query?: string): string {
       displayRows = sampled.flatMap((s) => s.rows);
       const step = Math.max(...sampled.map((s) => s.step));
       if (displayRows.length < rows.length) {
-        note = `\n(Showing ${displayRows.length} of ${rows.length} buckets: about 1 in ${step} points${faceted ? " per series" : ""}, plus the first, last, peak and low points and every gap. Query a narrower window to see every bucket.)`;
+        note = `\n(Showing ${displayRows.length} of ${rows.length} buckets: about 1 in ${step} points${faceted ? " per series" : ""}, plus the first, last, peak and low points and every gap. Use read_result for saved buckets, or query a narrower window.)`;
       }
     }
     if (faceted) note += limitNote(new Set(rows.map(facetValue)).size, query, DEFAULT_FACET_LIMIT);
@@ -363,6 +364,5 @@ export function formatNrqlCsv(rows: Row[], query?: string): string {
   // ── Raw events (fallback) ──
   const keys = visibleKeys(rows, shape);
   const headers = keys.length > 0 ? keys : unionKeys(rows);
-  const body = rows.map((r) => () => headers.map((k) => fmtVal(r[k])));
-  return nrCsv(headers, body, uncut) + limitNote(rows.length, query, DEFAULT_EVENT_LIMIT);
+  return compactTable(rows, headers, fmtVal, cutNote, uncut) + limitNote(rows.length, query, DEFAULT_EVENT_LIMIT);
 }

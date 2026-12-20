@@ -1,3 +1,4 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Loader2, Plus, Sparkles } from "lucide-react";
 import { toast } from "sonner";
@@ -11,7 +12,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { formatRelative, formatShortDate } from "../../lib/format";
 import { navigate } from "../../lib/hooks";
 import { providerLabel } from "../../lib/providers";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { ProviderDot } from "../common/ProviderDot";
 import { SegmentedControl } from "../common/SegmentedControl";
 import { ConfirmButton, Section } from "./parts";
@@ -57,21 +58,23 @@ function Provenance({ memory }: { memory: Memory }) {
 }
 
 export function MemorySettings() {
-  const utils = trpc.useUtils();
-  const { data: memories, isLoading } = trpc.memory.list.useQuery();
-  const { data: types } = trpc.provider.getRegisteredTypes.useQuery();
-  const optimize = trpc.memory.optimize.useMutation({
+  const trpc = useTRPC();
+  const utils = useRpc();
+
+  const { data: types } = useQuery(trpc.provider.getRegisteredTypes.queryOptions());
+  const optimize = useMutation(trpc.memory.optimize.mutationOptions({
     onSuccess: (data, { toolName }) => {
-      utils.memory.list.invalidate();
+      utils.cache.invalidateQueries(utils.trpc.memory.list.queryFilter());
       const { kept, updated, deleted } = data.stats;
       if (data.success) toast.success(`Optimized ${labelOf(toolName)}: kept ${kept}, updated ${updated}, deleted ${deleted}`);
       else toast.error(data.error ?? "Optimization failed");
     },
     onError: (e) => toast.error(e.message),
-  });
+  }));
 
   const [filter, setFilter] = useState(ALL);
   const [page, setPage] = useState(0);
+  const { data: memories, isLoading } = useQuery(trpc.memory.list.queryOptions({ source: filter === ALL ? undefined : filter, page, size: PAGE }));
   const [adding, setAdding] = useState(false);
 
   const labels = useMemo(
@@ -83,15 +86,15 @@ export function MemorySettings() {
   const counts = useMemo(() => {
     const m = new Map<string, number>();
     for (const t of types ?? []) m.set(t.type, 0);
-    for (const mem of memories ?? []) m.set(mem.toolName, (m.get(mem.toolName) ?? 0) + 1);
+    for (const { source, n } of memories?.counts ?? []) m.set(source, n);
     return m;
   }, [memories, types]);
 
-  const pool = (memories ?? []).filter((m) => filter === ALL || m.toolName === filter);
-  const pages = Math.max(1, Math.ceil(pool.length / PAGE));
-  const current = Math.min(page, pages - 1);
+  const total = memories?.total ?? 0;
+  const pages = Math.max(1, Math.ceil(total / PAGE));
+  const current = memories?.page ?? 0;
   const start = current * PAGE;
-  const rows = pool.slice(start, start + PAGE);
+  const rows = memories?.rows ?? [];
   const optimizing = optimize.isPending;
 
   return (
@@ -104,7 +107,7 @@ export function MemorySettings() {
             setFilter(v);
             setPage(0);
           }}
-          options={[[ALL, memories?.length ?? 0] as const, ...counts].map(([key, n]) => ({
+          options={[[ALL, memories?.counts.reduce((sum, item) => sum + item.n, 0) ?? 0] as const, ...counts].map(([key, n]) => ({
             value: key,
             label: (
               <>
@@ -116,7 +119,7 @@ export function MemorySettings() {
         />
         <span className="flex-1" />
         {filter !== ALL && (
-          <Button variant="outline" size="sm" disabled={pool.length === 0 || optimizing} onClick={() => optimize.mutate({ toolName: filter })}>
+          <Button variant="outline" size="sm" disabled={total === 0 || optimizing} onClick={() => optimize.mutate({ toolName: filter })}>
             {optimizing ? <Loader2 className="animate-spin" /> : <Sparkles />}
             {optimizing ? "Optimizing" : "Optimize"}
           </Button>
@@ -145,10 +148,10 @@ export function MemorySettings() {
             ))}
           </ul>
         )}
-        {pool.length > 0 && (
+        {total > 0 && (
           <div className="flex items-center gap-2 border-t px-4 py-2.5">
             <p className="flex-1 text-[13px]/[18px] text-muted-foreground">
-              Showing {start + 1}–{start + rows.length} of {pool.length.toLocaleString()}
+              Showing {start + 1}–{start + rows.length} of {total.toLocaleString()}
             </p>
             <Button variant="outline" size="sm" disabled={current === 0} onClick={() => setPage(current - 1)}>
               Previous
@@ -176,15 +179,16 @@ export function MemorySettings() {
 }
 
 function MemoryRow({ memory, label }: { memory: Memory; label: string }) {
-  const utils = trpc.useUtils();
-  const update = trpc.memory.update.useMutation({ onSuccess: () => utils.memory.list.invalidate() });
-  const remove = trpc.memory.remove.useMutation({
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const update = useMutation(trpc.memory.update.mutationOptions({ onSuccess: () => utils.cache.invalidateQueries(utils.trpc.memory.list.queryFilter()) }));
+  const remove = useMutation(trpc.memory.remove.mutationOptions({
     onSuccess: () => {
-      utils.memory.list.invalidate();
+      utils.cache.invalidateQueries(utils.trpc.memory.list.queryFilter());
       toast("Memory deleted");
     },
     onError: (e) => toast.error(e.message),
-  });
+  }));
   const [draft, setDraft] = useState<string | null>(null);
 
   if (draft !== null) {
@@ -258,15 +262,16 @@ function MemoryRow({ memory, label }: { memory: Memory; label: string }) {
 }
 
 function AddMemoryForm({ initialProvider, options, onDone }: { initialProvider: string; options: [string, string][]; onDone: () => void }) {
-  const utils = trpc.useUtils();
-  const create = trpc.memory.create.useMutation({
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const create = useMutation(trpc.memory.create.mutationOptions({
     onSuccess: () => {
-      utils.memory.list.invalidate();
+      utils.cache.invalidateQueries(utils.trpc.memory.list.queryFilter());
       toast.success("Memory added");
       onDone();
     },
     onError: (e) => toast.error(e.message),
-  });
+  }));
   const [provider, setProvider] = useState(initialProvider);
   const [note, setNote] = useState("");
 

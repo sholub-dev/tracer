@@ -15,14 +15,14 @@ function buildExecuteHogqlTool(
   collectedQueries: ProviderQuery[],
 ) {
   return diagnosticRead(queryTool({
-    description: "Execute a HogQL query against PostHog.",
+    description: "Execute HogQL. Expect 100 rows by default. Use LIMIT n to choose another count and stable ORDER BY with LIMIT and OFFSET when paging.",
     queryDescription: "The HogQL query to execute. Alias every selected value and facet with AS '<plain name>' (a person reads the column names).",
     collectedQueries,
     run: async (query, signal) => {
-      const raw = (await provider.executeRawQuery(query, signal)) as Record<string, unknown>[];
+      const { rows: raw, truncated } = await provider.executeHogql(query, signal);
       // The card gets time-bucketed rows reshaped as New Relic's timeseries so they chart. The model reads the CSV of the
       // original rows: HogQL already returns buckets as readable strings under their own alias.
-      return { rows: toChartRows(raw), analysis: formatHogqlCsv(raw, query) };
+      return { rows: toChartRows(raw), original: raw, truncated, analysis: formatHogqlCsv(raw, query) };
     },
   }));
 }

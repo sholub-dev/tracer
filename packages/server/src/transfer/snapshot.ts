@@ -1,5 +1,8 @@
+import { clearSessionMemories } from "../tools/memory-notes.js";
+import { changed } from "../lib/session-events.js";
+import { importedMessages, portableMessages } from "../lib/chat-files.js";
 import { isPlainObject } from "@tracer-sh/shared";
-import { and, asc, getTableColumns, gt, gte, ne, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, getTableColumns, gt, gte, inArray, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import { runInTransaction, type Db } from "../db/driver.js";
 import * as schema from "../db/schema.js";
@@ -82,7 +85,12 @@ export async function readTable(tx: Db, name: string, table: SQLiteTable, match?
   for (let cursor = -1; ;) {
     const page = await tx.select({ ...getTableColumns(table), __rowid: rowid }).from(table)
       .where(and(where, gt(rowid, cursor))).orderBy(asc(rowid)).limit(READ_PAGE_ROWS).all() as Record<string, unknown>[];
+    const withFiles = name === "chat_sessions" && page.length
+      ? new Set((await tx.selectDistinct({ id: schema.chatFiles.sessionId }).from(schema.chatFiles)
+        .where(inArray(schema.chatFiles.sessionId, page.map(row => String(row.id)))).all()).map(r => r.id))
+      : null;
     for (const { __rowid, ...row } of page) {
+      if (withFiles && (withFiles.has(String(row.id)) || String(row.messages).startsWith("z2:"))) row.messages = await portableMessages(tx, String(row.id), String(row.messages));
       rows.push(name === "chat_sessions" ? { ...row, ...SESSION_RUN_STATE } : row);
       cursor = __rowid as number;
     }
@@ -178,7 +186,16 @@ export async function importSnapshot(db: Db, snapshot: Snapshot): Promise<Record
     }
     for (const [name, table] of TABLES) {
       const rows = name === "session_timers" ? [] : (snapshot.tables[name] ?? []).filter((r) => !isDesktopOnly(name, r));
-      for (const batch of batches(rows)) await tx.insert(table).values(batch as never).run();
+      for (const batch of batches(rows)) {
+        const files: (typeof schema.chatFiles.$inferInsert)[] = [];
+        const values = name !== "chat_sessions" ? batch : batch.map(row => {
+          const saved = importedMessages(String(row.id), String(row.messages));
+          files.push(...saved.files);
+          return { ...row, messages: saved.text };
+        });
+        await tx.insert(table).values(values as never).run();
+        for (const part of batches(files)) await tx.insert(schema.chatFiles).values(part).run();
+      }
       counts[name] = rows.length;
     }
     // The triggers logged the import itself; the receiver takes the sender's log, so the next merge finds no difference.
@@ -187,5 +204,7 @@ export async function importSnapshot(db: Db, snapshot: Snapshot): Promise<Record
       await tx.insert(schema.syncRows).values(batch.map((r) => ({ tbl: r.tbl, rowKey: r.row_key, changedAt: r.changed_at, localAt, deleted: r.deleted }))).run();
     }
   });
+  clearSessionMemories();
+  changed("reset");
   return counts;
 }

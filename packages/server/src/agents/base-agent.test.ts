@@ -44,7 +44,9 @@ function memoryDb(): Db {
     CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, messages TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'idle',
       kind TEXT, summary TEXT, summary_up_to INTEGER, summary_created_at INTEGER, run_scope TEXT, resumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, active_at INTEGER);
-    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
+    CREATE TABLE action_receipts (session_id TEXT, operation TEXT, receipt TEXT, PRIMARY KEY(session_id, operation));
+    CREATE TABLE check_history (session_id TEXT, scheduled INTEGER, started INTEGER, missed INTEGER, interval INTEGER, PRIMARY KEY(session_id, scheduled));
+    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, scheduled_at INTEGER, scope TEXT, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
     CREATE TABLE tool_memories (id INTEGER PRIMARY KEY AUTOINCREMENT, tool_name TEXT NOT NULL, note TEXT NOT NULL, review_note TEXT, source_session_id TEXT, source TEXT NOT NULL DEFAULT 'agent', last_used_at INTEGER, uid TEXT, created_at INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE monitor_triggers (id TEXT PRIMARY KEY, monitor_id TEXT, triggered_at INTEGER, window_start INTEGER NOT NULL, session_id TEXT, reported TEXT, device_id TEXT);
     CREATE TABLE agent_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent_type TEXT NOT NULL, model TEXT,
@@ -98,12 +100,13 @@ const UNKNOWN_ERROR_SSE = MID_STREAM_ERROR_SSE.replace("overloaded_error", "unex
 const DROPPED = "dropped";
 /** A script entry that sends part of an answer, then never finishes. */
 const STALLED = "stalled";
-/** A script entry that streams endless reasoning and never finishes. */
-const RUNAWAY = "runaway";
+/** A long but completed reasoning step. */
+
 const THINKING_SSE = sse([
   MESSAGE_START,
   ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" } }],
-  ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "x".repeat(500) } }],
+  ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "x".repeat(41000) } }],
+  ...end("end_turn"),
 ]);
 
 /** `fail` first requests get a non-retryable API error; `hold` never answers; `script` sets each request's SSE body (null fails it). */
@@ -132,10 +135,6 @@ function fakeAnthropic({ fail = 0, hold = false, script = [] as (string | null)[
         res.write(MID_STREAM_ERROR_SSE.slice(0, MID_STREAM_ERROR_SSE.lastIndexOf("event: error")));
         return;
       }
-      if (script[bodies.length - 1] === RUNAWAY) {
-        res.write(THINKING_SSE);
-        return;
-      }
       if (script[bodies.length - 1] === DROPPED) {
         res.write(MID_STREAM_ERROR_SSE.slice(0, MID_STREAM_ERROR_SSE.lastIndexOf("event: error")));
         setTimeout(() => res.destroy(), 50);
@@ -152,6 +151,7 @@ function fakeAnthropic({ fail = 0, hold = false, script = [] as (string | null)[
 test("system date block has no clock time; the time text does", async () => {
   assert.match(await getCurrentDateBlock(), DATE_LINE_WITHOUT_TIME);
   assert.match(await getCurrentTimeText(), MINUTE);
+  assert.match(await getCurrentDateBlock(undefined, [], "UTC", Date.UTC(2025, 0, 5)), /January 5, 2025/);
 });
 
 test("send time is stamped once on the newest user message and replayed unchanged on later turns", () => {
@@ -165,6 +165,10 @@ test("send time is stamped once on the newest user message and replayed unchange
     { id: "u2", role: "user", parts: [{ type: "text", text: "second" }] }], "[t2]");
   const model = withSentTimes(turn2);
   assert.deepEqual(model[0].parts, [{ type: "text", text: "first" }, { type: "text", text: "[t1]" }]);
+  const first = { ...turn2[0], metadata: { sentTime: "[t1]", referenceTime: Date.UTC(2025, 0, 5) } };
+  const replay = withSentTimes([first, ...turn2.slice(1)], true);
+  assert.deepEqual(replay[0], withSentTimes([first], true)[0]);
+  assert.match(JSON.stringify(replay[0]), /2025-01-05T00:00:00.000Z/);
   assert.deepEqual(model[1], turn2[1]);
   assert.deepEqual(model[2].parts, [{ type: "text", text: "second" }, { type: "text", text: "[t2]" }]);
 });
@@ -624,33 +628,18 @@ test("a stopped run keeps its partial reply and is not a failure", async () => {
   assert.equal(reply.metadata, undefined);
 });
 
-test("a run stopped by the reasoning cap is a failure: the follow-up work hears of it", { timeout: 15_000 }, async () => {
-  const config = CONFIG as { maxReasoningCharsPerStep: number };
-  const cap = config.maxReasoningCharsPerStep;
-  config.maxReasoningCharsPerStep = 100;
-  try {
-    const r = await retryRun({ script: [RUNAWAY] }, [0]);
-    assert.equal(r.bodies.length, 1);
-    assert.equal(r.completed, 0);
-    assert.equal(r.failed.length, 1, "onFailed fires once");
-    assert.equal(r.status, "done");
-  } finally {
-    config.maxReasoningCharsPerStep = cap;
-  }
+test("long productive reasoning can exceed the old character guard", async () => {
+  const r = await retryRun({ script: [THINKING_SSE] }, []);
+  assert.equal(r.bodies.length, 1);
+  assert.equal(r.failed.length, 0);
+  assert.equal(r.completed, 1);
 });
 
-test("a reply cut off by the reasoning cap keeps the error so a returning viewer sees it", { timeout: 15_000 }, async () => {
-  const config = CONFIG as { maxReasoningCharsPerStep: number };
-  const cap = config.maxReasoningCharsPerStep;
-  config.maxReasoningCharsPerStep = 100;
-  try {
-    const r = await retryRun({ script: [TOOL_CALL_SSE, RUNAWAY] }, [0], undefined, { lookup: tool({ inputSchema: z.object({}), execute: async () => "ok" }) });
-    const reply = r.saved.at(-1)!;
-    assert.equal(reply.role, "assistant");
-    assert.equal((reply.metadata as { error?: string } | undefined)?.error, "The model reasoned past 100 characters in one step");
-  } finally {
-    config.maxReasoningCharsPerStep = cap;
-  }
+test("repeated identical failed reads stop with a recoverable explanation", async () => {
+  const tools = { lookup: tool({ inputSchema: z.object({}), execute: async () => ({ error: "offline" }) }) };
+  const r = await retryRun({ script: [TOOL_CALL_SSE, TOOL_CALL_SSE, TOOL_CALL_SSE, SSE] }, [], undefined, tools);
+  assert.equal(r.bodies.length, 3);
+  assert.match(r.failed[0], /same request keeps failing/);
 });
 
 test("a model stream that goes silent is a failed attempt: re-run, then reported", { timeout: 15_000 }, async () => {
@@ -1050,4 +1039,19 @@ test("one independent check can request better evidence without a second review 
   assert.deepEqual(cards.map(c => c.output?.recorded), [false, true]);
   assert.equal(cards.at(-1)?.output?.unchecked, undefined);
   assert.doesNotMatch(JSON.stringify(r.saved), /Hi there/);
+});
+
+test("productive reads can pass 100 steps and the measured SDK usage counts each call once", async () => {
+  const { timingFor } = await import("../llm/local-timing.js");
+  const db = memoryDb();
+  const script = Array.from({ length: 101 }, (_, i) => TOOL_CALL_SSE.replace("toolu_1", "toolu_" + i));
+  let reads = 0;
+  const tools = { lookup: tool({ inputSchema: z.object({}), execute: async () => ({ n: ++reads }) }) };
+  const r = await retryRun({ script: [...script, SSE] }, [], undefined, tools, undefined, true, false, db);
+  assert.equal(reads, 101);
+  assert.equal(r.completed, 1);
+  assert.equal(r.runs.length, 102);
+  assert.equal(r.runs.reduce((n, run) => n + run.inputTokens, 0), 1020);
+  assert.equal(timingFor(db, "s1")?.model?.count, 102);
+  assert.doesNotMatch(JSON.stringify(timingFor(db, "s1")), /lookup|why|claude/);
 });

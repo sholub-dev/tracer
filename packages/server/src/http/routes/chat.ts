@@ -38,7 +38,7 @@ const chatSessionId = anySessionId.refine((id) => !id.startsWith("__"), "reserve
 // What the web client sends: text and inline files. Any other role or part would enter the history as if the model or a tool wrote it.
 const userPart = z.discriminatedUnion("type", [
   z.object({ type: z.literal("text"), text: z.string() }),
-  z.object({ type: z.literal("file"), mediaType: z.string(), filename: z.string().optional(), url: z.string().startsWith("data:") }),
+  z.object({ type: z.literal("file"), mediaType: z.string(), filename: z.string().optional(), url: z.string().startsWith("data:"), thumbnail: z.string().max(100_000).startsWith("data:image/jpeg;base64,").optional() }),
 ]);
 
 const chatBody = z.object({
@@ -68,14 +68,14 @@ export function registerChatRoutes(app: Hono, context: Context): void {
     const message = body.data.message as unknown as UIMessage;
     return replyWithRun(c, async () => {
       if (context.activeStreams.has(id)) return c.text(SESSION_BUSY, 409);
-      const { messages, summary, summaryUpTo } = await loadSessionMessages(context.db, id, message);
+      const { messages, kind, summary, summaryUpTo } = await loadSessionMessages(context.db, id, message);
       const result = await runChatAgent({
         sessionId: id,
         messages,
         summary,
         summaryUpTo,
         context,
-        ...await chatRunOptions(context, id, activeProvider),
+        ...await chatRunOptions(context, id, activeProvider, kind),
       });
 
       // AI title on the first message (fire-and-forget); a rejected request makes no model call.
@@ -168,9 +168,13 @@ export function registerChatRoutes(app: Hono, context: Context): void {
         const heartbeat = setInterval(() => {
           write("ping", () => "{}").catch(end);
         }, CONFIG.sseHeartbeatMs);
-        const unsub = active.broadcaster.subscribe((part) => {
-          write("part", () => JSON.stringify(part)).catch(end);
-        });
+        const cursor = c.req.query("cursor");
+        const resumable = cursor !== undefined;
+        if (resumable && !active.broadcaster.accepts(cursor)) write("reset", () => "{}").catch(end);
+        const unsub = active.broadcaster.subscribe((part, next) => {
+          if (resumable) write("chunk", () => JSON.stringify({ part, cursor: next })).catch(end);
+          else write("part", () => JSON.stringify(part)).catch(end);
+        }, cursor);
         unDone = active.broadcaster.onDone(async () => {
           try { await write("done", () => "{}"); } catch {}
           end();

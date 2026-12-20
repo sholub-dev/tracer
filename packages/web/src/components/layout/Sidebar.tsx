@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 import { Activity, CircleCheck, Plus, Settings } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -14,8 +15,9 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { navigate, useSessionLiveUpdates } from "../../lib/hooks";
-import { trpc } from "../../lib/trpc";
+import { useSessionLiveUpdates } from "../../lib/notifications";
+import { navigate } from "../../lib/hooks";
+import { useTRPC } from "../../lib/trpc";
 import { WEB_CONFIG } from "../../lib/config";
 import { IS_IOS } from "../../lib/platform";
 import { IconButton } from "../common/IconButton";
@@ -42,9 +44,10 @@ export function AppSidebar({
   onSelectSession,
   onNewSession,
 }: AppSidebarProps) {
+  const trpc = useTRPC();
   const { setOpenMobile } = useSidebar();
-  const monitorsQuery = trpc.monitors.list.useQuery();
   useSessionLiveUpdates();
+  const monitorsQuery = useQuery(trpc.monitors.count.queryOptions());
 
   const go = (fn: () => void) => {
     fn();
@@ -86,8 +89,8 @@ export function AppSidebar({
                 <Activity />
                 <span>Monitors</span>
               </SidebarMenuButton>
-              {monitorsQuery.data && (
-                <SidebarMenuBadge className="text-muted-foreground">{monitorsQuery.data.length}</SidebarMenuBadge>
+              {monitorsQuery.data != null && (
+                <SidebarMenuBadge className="text-muted-foreground">{monitorsQuery.data}</SidebarMenuBadge>
               )}
             </SidebarMenuItem>
           </SidebarMenu>
@@ -117,13 +120,14 @@ export function AppSidebar({
 }
 
 function VersionStatus() {
+  const trpc = useTRPC();
   const [showUpdateModal, setShowUpdateModal] = useState(false);
-  const updateCheck = trpc.update.check.useQuery(undefined, {
+  const updateCheck = useQuery(trpc.update.check.queryOptions(undefined, {
     staleTime: WEB_CONFIG.updateCheckStaleTimeMs,
     refetchInterval: WEB_CONFIG.updateCheckIntervalMs,
     refetchOnWindowFocus: true,
     enabled: !IS_IOS,
-  });
+  }));
   const version = updateCheck.data?.currentVersion ?? __APP_VERSION__;
 
   // "unknown": the server could not read its version, and a reload does not change that.

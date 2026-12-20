@@ -68,6 +68,22 @@ export const chatSessions = sqliteTable("chat_sessions", {
   index("idx_sessions_active").on(sql`coalesce(${t.activeAt}, ${t.updatedAt})`, t.kind, t.status, t.id, t.title),
 ]);
 
+// Local diagnostic observations never participate in snapshot or sync.
+export const observations = sqliteTable("chat_observations", {
+  sessionId: text("session_id").notNull().references(() => chatSessions.id, { onDelete: "cascade" }),
+  callId: text("call_id").notNull(),
+  tool: text("tool").notNull(),
+  title: text("title").notNull(),
+  payload: text("payload").notNull(),
+}, t => [primaryKey({ columns: [t.sessionId, t.callId] })]);
+
+export const chatFiles = sqliteTable("chat_files", {
+  id: text("id").primaryKey(),
+  sessionId: text("session_id").notNull().references(() => chatSessions.id, { onDelete: "cascade" }),
+  messageIndex: integer("message_index").notNull(),
+  url: text("url").notNull(),
+});
+
 export const monitors = sqliteTable("monitors", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
@@ -134,9 +150,25 @@ export const alertIssues = sqliteTable("alert_issues", {
   index("idx_alert_issues_trigger").on(t.triggerId),
 ]);
 
+export const actionReceipts = sqliteTable("action_receipts", {
+  sessionId: text("session_id").notNull().references(() => chatSessions.id, { onDelete: "cascade" }),
+  operation: text("operation").notNull(),
+  receipt: text("receipt").notNull(),
+}, t => [primaryKey({ columns: [t.sessionId, t.operation] })]);
+
+export const checkHistory = sqliteTable("check_history", {
+  sessionId: text("session_id").notNull().references(() => chatSessions.id, { onDelete: "cascade" }),
+  scheduled: integer("scheduled").notNull(),
+  started: integer("started"),
+  missed: integer("missed").notNull(),
+  interval: integer("interval"),
+}, t => [primaryKey({ columns: [t.sessionId, t.scheduled] })]);
+
 export const sessionTimers = sqliteTable("session_timers", {
   sessionId: text("session_id").primaryKey().references(() => chatSessions.id, { onDelete: "cascade" }),
   fireAt: integer("fire_at"),
+  scheduledAt: integer("scheduled_at"),
+  scope: text("scope"),
   note: text("note").notNull(),
   setAt: integer("set_at").notNull(),
   repeatSeconds: integer("repeat_seconds"),

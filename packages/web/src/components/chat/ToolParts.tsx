@@ -1,5 +1,8 @@
+import { useQuery } from "@tanstack/react-query";
 import { GCP_READ_NAMES, protectedText, redactSecrets } from "@tracer-sh/shared";
-import { memo, useRef } from "react";
+import { useTRPC } from "../../lib/trpc";
+import { AttachmentSession } from "../../lib/attachments";
+import { memo, useContext, useState, useRef, type ReactNode } from "react";
 import { AlertCircle, ClipboardCheck, Copy, History, Send, Timer, type LucideIcon } from "lucide-react";
 import { CLIENT_TOOL_NAMES, isPlainObject } from "@tracer-sh/shared";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
@@ -27,12 +30,19 @@ export interface ToolPart {
 }
 
 /** A saved sub-agent output part. */
+type QueryPart = {
+  type: "query"; query: string; results: unknown; totalRows?: number;
+  observationId?: string; observedAt?: number; window?: { begin: number; end: number };
+};
+
 type ProgressPart =
-  | { type: "query"; query: string; results: unknown; totalRows?: number }
+  | QueryPart
   | { type: "text"; content: string }
   | { type: "reasoning"; content: string };
 
 interface SubAgentOutput {
+  coverage?: string;
+  observationId?: string;
   analysis?: string;
   parts?: ProgressPart[];
   error?: string;
@@ -127,20 +137,30 @@ function rowsOf(output: unknown): unknown[] | null {
 
 function inputText(part: ToolPart): string | null {
   if (typeof part.input?.query === "string") return part.input.query;
-  return part.input && Object.keys(part.input).length ? JSON.stringify(part.input, null, 2) : null;
+  if (part.state !== "output-available" || providerOf(part.type) === "jira") return null;
+  return part.input && Object.keys(part.input).some(k => k !== "title") ? JSON.stringify(displayQueryData(part.input), null, 2) : null;
 }
 
 // Opening the query timeline should not put credentials or contact details on screen.
+const displayedResults = new WeakMap<object, unknown>();
 export function displayQueryData(value: unknown): unknown {
+  if (value && typeof value === "object") {
+    if (!displayedResults.has(value)) displayedResults.set(value, maskData(value));
+    return displayedResults.get(value);
+  }
+  return maskData(value);
+}
+
+function maskData(value: unknown): unknown {
   if (typeof value === "string") {
     if (!protectedText(value)) return value;
     const masked = redactSecrets(value).replace(/[\w.+-]+@[\w.-]+/g, "[email]");
     return protectedText(masked) ? "[redacted]" : masked;
   }
-  if (Array.isArray(value)) return value.map(displayQueryData);
+  if (Array.isArray(value)) return value.map(maskData);
   if (!isPlainObject(value)) return value;
   return Object.fromEntries(Object.entries(value).map(([key, item]) =>
-    [displayQueryData(key), /^(?:password|passwd|secret|token|api[_-]?key|authorization)$/i.test(key) ? "[redacted]" : displayQueryData(item)]));
+    [displayQueryData(key), /^(?:password|passwd|secret|token|api[_-]?key|authorization)$/i.test(key) ? "[redacted]" : maskData(item)]));
 }
 
 export const QueryBlock = memo(function QueryBlock({ query }: { query: string }) {
@@ -157,17 +177,57 @@ export const QueryBlock = memo(function QueryBlock({ query }: { query: string })
   );
 });
 
-function QueryDisclosure({ query }: { query: string }) {
+function ReadingTime({ reading }: { reading: QueryPart }) {
+  const { observedAt, window } = reading;
+  if (!observedAt && !window) return null;
+  const format = (ms: number) => new Date(ms).toLocaleString(undefined, { timeZoneName: "short" });
+  return <div className="mb-1 text-xs text-muted-foreground">
+    {observedAt && <div>Retrieved {format(observedAt)}</div>}
+    {window && <div>Window {format(window.begin)} – {format(window.end)}</div>}
+  </div>;
+}
+
+function SavedRows({ reading, provider }: { reading: QueryPart; provider: string }) {
+  const trpc = useTRPC();
+  const sessionId = useContext(AttachmentSession);
+  const [open, setOpen] = useState(false);
+  const saved = useQuery(trpc.sessions.observation.queryOptions({ sessionId, id: reading.observationId! }, { enabled: open, gcTime: 0, staleTime: Infinity }));
+  return <>
+    <ResultView data={saved.data ? displayQueryData(saved.data.rows) : reading.results} totalRows={saved.data ? undefined : reading.totalRows} provider={provider} query={reading.query} />
+    {!saved.data && <button type="button" disabled={saved.isFetching} className="text-xs text-primary hover:underline"
+      onClick={() => open ? void saved.refetch() : setOpen(true)}>
+      {saved.isFetching ? "Loading rows…" : open ? "Saved rows unavailable. Retry" : "Load all saved rows"}
+    </button>}
+  </>;
+}
+
+function QueryDisclosure({ query, provider, reading }: { query: string; provider: string; reading?: QueryPart }) {
+  const label = providerLabel(provider);
   return (
-    <Collapsible>
-      <FoldTrigger className="-ml-1 flex items-center gap-1 rounded px-1 py-1 text-xs text-muted-foreground hover:text-foreground">
-        <span className="group-data-[state=open]/trigger:hidden">View query</span>
-        <span className="hidden group-data-[state=open]/trigger:inline">Hide query</span>
+    <Collapsible className="contents">
+      <FoldTrigger chevronEnd aria-label={`${label} query`}
+        className="ml-auto flex shrink-0 items-center gap-1 rounded py-1 text-xs text-muted-foreground hover:text-foreground">
+        {label}
       </FoldTrigger>
-      <CollapsibleContent className="mt-1">
+      <CollapsibleContent className="mt-1 min-w-0 basis-full">
+        {reading && <ReadingTime reading={reading} />}
         <QueryBlock query={query} />
       </CollapsibleContent>
     </Collapsible>
+  );
+}
+
+function StepHeader({ part, children }: { part: ToolPart; children: ReactNode }) {
+  const provider = providerOf(part.type);
+  const parts = stepParts(part);
+  const reading = parts.find(p => p.type === "query");
+  const query = reading?.query ?? inputText(part);
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-3">
+      {children}
+      {query ? <QueryDisclosure reading={reading} provider={provider} query={query} /> :
+        <span className="shrink-0 text-xs text-muted-foreground">{providerLabel(provider)}</span>}
+    </div>
   );
 }
 
@@ -186,14 +246,17 @@ function Narration({ content, isAnimating }: { content: string; isAnimating: boo
 }
 
 function ProgressItems({ parts, isAnimating, provider }: { parts: ProgressPart[]; isAnimating: boolean; provider: string }) {
+  const firstQuery = parts.findIndex(p => p.type === "query");
   return (
     <>
       {parts.map((p, i) => {
         if (p.type === "query") {
           return (
             <div key={i} className="space-y-2">
-              {p.query && <QueryDisclosure query={p.query} />}
-              <ResultView data={p.results} totalRows={p.totalRows} provider={provider} query={p.query} />
+              {i !== firstQuery && p.query && <div className="flex flex-wrap"><QueryDisclosure reading={p} provider={provider} query={p.query} /></div>}
+              {p.observationId && p.totalRows && Array.isArray(p.results) && p.totalRows > p.results.length
+                ? <SavedRows key={p.observationId} reading={p} provider={provider} />
+                : <ResultView data={p.results} totalRows={p.totalRows} provider={provider} query={p.query} />}
             </div>
           );
         }
@@ -330,41 +393,32 @@ function StepBody({ part, isAnimating }: { part: ToolPart; isAnimating: boolean 
 
   const parts = stepParts(part).map(p => p.type === "query" ? { ...p, results: displayQueryData(p.results) } : p);
   if (parts.length > 0 || !complete) {
-    const query = typeof part.input?.query === "string" ? part.input.query : null;
-    return (
-      <>
-        {parts.length === 0 && query && <QueryDisclosure query={query} />}
-        <ProgressItems parts={parts} isAnimating={running} provider={providerOf(part.type)} />
-      </>
-    );
+    return <>
+      {isSubAgentOutput(output) && output.coverage && !output.observationId &&
+        <ErrorLine>Original results could not be saved. Only the preview is available.</ErrorLine>}
+      <ProgressItems parts={parts} isAnimating={running} provider={providerOf(part.type)} />
+    </>;
   }
 
   // Raw outputs: GCP MCP results, New Relic issue actions and pre-progress sessions.
-  const query = inputText(part);
   const result = displayQueryData(output);
   const alerts = part.type === "tool-list_nr_issues" && isPlainObject(result) && !hasErrorOutput(result) &&
     Array.isArray(result.issues) && result.issues.every(isPlainObject) ? (
       <AlertIssues issues={result.issues} entityName={typeof result.entityName === "string" ? result.entityName : undefined} hours={typeof result.sinceHours === "number" ? result.sinceHours : undefined}
         truncated={result.truncated === true} />
     ) : null;
-  return (
-    <>
-      {query && <QueryDisclosure query={query} />}
-      {alerts ?? (result != null && <ResultView data={result} provider={providerOf(part.type)} />)}
-    </>
-  );
+  return alerts ?? (result != null && <ResultView data={result} provider={providerOf(part.type)} />);
 }
 
 type StepProps = { part: ToolPart; isAnimating: boolean };
 
 // The AI SDK clones the streaming message per chunk, so part identity changes even when nothing read here did.
 function stepPropsEqual(prev: StepProps, next: StepProps): boolean {
-  if (prev.isAnimating !== next.isAnimating) return false;
   const a = prev.part;
   const b = next.part;
-  if (a === b) return true;
+
   if (a.toolCallId !== b.toolCallId || a.type !== b.type || a.state !== b.state) return false;
-  if (a.state === "output-available" || a.state === "output-error") return true;
+  if (a.state !== "output-available" && a.state !== "output-error" && prev.isAnimating !== next.isAnimating) return false;
   return a.output === b.output && a.errorText === b.errorText && a.input?.task === b.input?.task && a.input?.query === b.input?.query && a.input?.title === b.input?.title;
 }
 
@@ -374,18 +428,20 @@ export const ProviderStep = memo(function ProviderStep({ part, isAnimating }: St
   const settled = part.state === "output-available" || part.state === "output-error";
   const failed = !!stepError(part);
   return (
-    <li className="animate-in fade-in duration-200">
+    <li data-call={part.toolCallId} className="animate-in fade-in duration-200">
       <Collapsible defaultOpen>
-        <FoldTrigger
-          chevronEnd
-          chevronClassName="text-muted-foreground"
-          className="-ml-1.5 flex max-w-full items-center gap-2 rounded-md px-1.5 py-1 text-left hover:text-foreground"
-        >
-          <ProviderDot provider={provider} className={cn(failed && "bg-destructive")} />
-          <span className="sr-only">{providerLabel(provider)}{failed && ", failed"}:</span>
-          <span className={cn("min-w-0 text-sm font-medium [overflow-wrap:anywhere]", failed && "text-muted-foreground")}>{String(displayQueryData(stepTitle(part, provider)))}</span>
-          {!settled && !isAnimating && <span className="shrink-0 text-xs text-muted-foreground">Stopped</span>}
-        </FoldTrigger>
+        <StepHeader part={part}>
+          <FoldTrigger
+            chevronEnd
+            chevronClassName="text-muted-foreground"
+            className="-ml-1.5 flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left hover:text-foreground"
+          >
+            <ProviderDot provider={provider} className={cn(failed && "bg-destructive")} />
+            {failed && <span className="sr-only">Failed: </span>}
+            <span className={cn("min-w-0 text-sm font-medium [overflow-wrap:anywhere]", failed && "text-muted-foreground")}>{String(displayQueryData(stepTitle(part, provider)))}</span>
+            {!settled && !isAnimating && <span className="shrink-0 text-xs text-muted-foreground">Stopped</span>}
+          </FoldTrigger>
+        </StepHeader>
         <CollapsibleContent className="mt-2 space-y-2 sm:ml-4">
           <StepBody part={part} isAnimating={isAnimating} />
         </CollapsibleContent>
@@ -399,11 +455,10 @@ export const ProviderStep = memo(function ProviderStep({ part, isAnimating }: St
 export function ResultCard({ part, inline = false }: { part: ToolPart; inline?: boolean }) {
   const provider = providerOf(part.type);
   return (
-    <div className={inline ? "mt-4 border-y py-3" : "rounded-xl border bg-card p-4 font-sans text-base leading-normal shadow-sm max-sm:px-3"}>
-      <div className="flex items-baseline gap-3">
+    <div data-call={part.toolCallId} className={inline ? "mt-4 border-y py-3" : "rounded-xl border bg-card p-4 font-sans text-base leading-normal shadow-sm max-sm:px-3"}>
+      <StepHeader part={part}>
         <p className="min-w-0 flex-1 text-sm font-medium break-words text-foreground">{String(displayQueryData(stepTitle(part, provider)))}</p>
-        <span className="shrink-0 text-xs text-muted-foreground">{providerLabel(provider)}</span>
-      </div>
+      </StepHeader>
       <div className="mt-2 space-y-2"><StepBody part={part} isAnimating={false} /></div>
     </div>
   );

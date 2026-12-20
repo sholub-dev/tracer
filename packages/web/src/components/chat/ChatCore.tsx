@@ -7,12 +7,17 @@ import {
   useLayoutEffect,
   useImperativeHandle,
   forwardRef,
-  startTransition,
+  type RefObject,
   type ReactNode,
 } from "react";
+import { AttachmentSession, resolveFiles, withPreviews } from "../../lib/attachments";
+import { replaceEqualDeep } from "@tanstack/react-query";
+import { useHistory } from "../../lib/history";
+import { useLiveStream } from "../../lib/use-live-stream";
 import { useChat, Chat } from "@ai-sdk/react";
 import { DefaultChatTransport, type FileUIPart, type UIMessage } from "ai";
-import { CLIENT_TOOL_NAMES, readAskUser } from "@tracer-sh/shared";
+import { heldQueues, checkRequestSize, recoverDraft, saveDraft, tooLarge, useDraft } from "../../lib/drafts";
+import { MAX_REQUEST_BYTES, CLIENT_TOOL_NAMES, readAskUser } from "@tracer-sh/shared";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -22,11 +27,11 @@ import { isSteered } from "@tracer-sh/shared";
 import { appendKept, canSendQueued, lastTurnMessage, splitSteered } from "../../lib/message-queue";
 import { anchorOf, placeSteered, withAnchor } from "../../lib/steer-thread";
 import { askState, type AskState } from "../../lib/ask-card";
-import { trpc } from "../../lib/trpc";
+import { useRpc } from "../../lib/trpc";
 import { WEB_CONFIG } from "../../lib/config";
 import { serverFetch } from "../../lib/server-fetch";
 import { IS_IOS } from "../../lib/platform";
-import { preloadResultChunks } from "../charts/ResultView";
+import { preloadMarkdown } from "../../lib/markdown";
 import { ActivityLine } from "./ChatIndicators";
 import { endsAnswered } from "./activity";
 import { Composer, STEER_PLACEHOLDER, type Attachment } from "./Composer";
@@ -36,7 +41,6 @@ import { textOf } from "./MessageView";
 import { MessageRow, type RenderView } from "./MessageRow";
 import { Transcript } from "./Transcript";
 
-const INITIAL_ROWS = 2;
 const MAX_ATTACH_BYTES = 10 * 1024 * 1024;
 
 // Empty type allowed: many text files report no MIME type.
@@ -50,6 +54,8 @@ interface ChatCoreProps {
   placeholder?: string;
   extraBody?: Record<string, unknown>;
   initialMessages?: UIMessage[];
+  historyOffset?: number;
+  onLiveComplete?: () => void;
   onStatusChange?: (status: string, messages: UIMessage[]) => void;
   initialInput?: string;
   variant?: "full" | "panel";
@@ -84,11 +90,12 @@ interface ChatCoreProps {
 }
 
 export interface ChatCoreRef {
+  completeHistory: () => Promise<UIMessage[] | null>;
   readonly messages: UIMessage[];
   setMessages: (msgs: UIMessage[]) => void;
   sendMessage: (msg: { text: string; files?: FileUIPart[] }) => void;
   /** Replaces the messages with the saved ones when a streaming response was lost; ignored unless the chat is streaming. */
-  adoptSaved: (msgs: UIMessage[]) => void;
+  adoptSaved: (msgs: UIMessage[], offset: number) => void;
   scrollToBottom: (opts?: { animation?: "instant" | "smooth" }) => void;
   scrollToTop: (opts?: { animation?: "instant" | "smooth" }) => void;
   readonly streaming: boolean;
@@ -122,6 +129,8 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
     placeholder = "Send a message",
     extraBody,
     initialMessages,
+    historyOffset = 0,
+    onLiveComplete,
     onStatusChange,
     initialInput = "",
     variant = "full",
@@ -142,72 +151,46 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
   },
   ref,
 ) {
-  const [input, setInput] = useState(initialInput);
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
   const compact = variant === "panel";
   const rootRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  const addFiles = useCallback((incoming: FileList | File[]) => {
-    const list = Array.from(incoming);
-    const ok = list.filter((f) => isAttachable(f.type) && f.size <= MAX_ATTACH_BYTES);
-    if (ok.length < list.length) toast.error("Some files were skipped", { description: "Unsupported type or over 10 MB." });
-    if (ok.length) {
-      setAttachments((prev) => [...prev, ...ok.map((f) => ({ file: f, url: f.type.startsWith("image/") ? URL.createObjectURL(f) : null }))]);
-    }
-  }, []);
-
-  const removeAttachment = useCallback((idx: number) => {
-    setAttachments((prev) => {
-      const url = prev[idx]?.url;
-      if (url) URL.revokeObjectURL(url);
-      return prev.filter((_, i) => i !== idx);
-    });
-  }, []);
-
+  const attachmentInput = useRef<(files: FileList) => void>(() => {});
   // Messages typed during a reply: queued ones go out after it, steered ones are already with the agent.
-  const [queue, setQueue] = useState<QueuedMessage[]>([]);
+  const [queue, setQueue] = useState<QueuedMessage[]>(() => (heldQueues.get(chatId) ?? []).map(({ text, files }, id) =>
+    ({ id, text, attachments: files.map(file => ({ file, url: null })) })));
+  useLayoutEffect(() => {
+    if (queue.length) heldQueues.set(chatId, queue.map(item => ({ text: item.text, files: item.attachments.map(a => a.file) })));
+    else heldQueues.delete(chatId);
+  }, [chatId, queue]);
   const [steered, setSteered] = useState<UIMessage[]>([]);
-  const nextQueueId = useRef(0);
+  const nextQueueId = useRef(queue.length);
   const reconciling = useRef(false);
-  const utils = trpc.useUtils();
+  const utils = useRpc();
   // Steered messages a step of the agent saw, with the step they landed before, reported by the server during the reply.
   const seenSteerIds = useRef(new Map<string, number>());
   // Set by a stop: the queue then waits for the user instead of sending on its own.
-  const queueHeld = useRef(false);
+  const queueHeld = useRef(queue.length > 0);
   // Set while a queued message is on its way: the status stays "ready" while its files are read, and the next one must wait.
   const queueSending = useRef(false);
 
-  // Revoke any still-pending thumbnail URLs on unmount.
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
-  const queueRef = useRef(queue);
-  queueRef.current = queue;
-  useEffect(() => () => {
-    [...attachmentsRef.current, ...queueRef.current.flatMap((q) => q.attachments)].forEach((a) => a.url && URL.revokeObjectURL(a.url));
-  }, []);
-
-  const { dragActive, dropProps } = useFileDrop(addFiles, !readOnly && !inputDisabled);
-
-  // Long sessions paint the last rows first; older rows follow right after (auto-follow keeps the bottom anchored).
-  const [showAll, setShowAll] = useState(() => (initialMessages?.length ?? 0) <= INITIAL_ROWS);
-  useEffect(() => {
-    preloadResultChunks();
-    if (showAll) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const raf = requestAnimationFrame(() => {
-      timer = setTimeout(() => startTransition(() => setShowAll(true)), 0);
-    });
-    return () => {
-      cancelAnimationFrame(raf);
-      clearTimeout(timer);
-    };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const { dragActive, dropProps } = useFileDrop((files) => attachmentInput.current(files), !readOnly && !inputDisabled);
 
   const extraBodyRef = useRef(extraBody);
   extraBodyRef.current = extraBody;
 
   // Chat instance: stable per mount (the component is keyed externally).
+  const pending = useRef<{ text: string; files: File[]; id?: string } | null>(null);
+  const rejectSend = () => {
+    if (!pending.current) return;
+    const id = pending.current.id;
+    if (id && chat.messages.at(-1)?.id === id) chat.messages = chat.messages.slice(0, -1);
+    recoverDraft(chatId, pending.current);
+    pending.current = null;
+    queueHeld.current = true;
+    queueSending.current = false;
+  };
+  const [phase, setPhase] = useState("");
   const [chat] = useState(
     () =>
       new Chat({
@@ -215,12 +198,27 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
         messages: initialMessages,
         transport: new DefaultChatTransport({
           api: apiEndpoint,
-          fetch: serverFetch,
-          prepareSendMessagesRequest: ({ id, messages }) => ({
-            body: { id, message: messages[messages.length - 1], ...extraBodyRef.current },
-          }),
+          fetch: async (input, init) => {
+            try {
+              checkRequestSize(init?.body);
+              const response = await serverFetch(input, init);
+              if (response.ok) pending.current = null;
+              else rejectSend();
+              return response;
+            } catch (err) {
+              rejectSend();
+              throw err;
+            }
+          },
+          prepareSendMessagesRequest: async ({ id, messages }) => {
+            const message = messages[messages.length - 1];
+            if (pending.current) pending.current.id = message.id;
+            return { body: { id, message: await withPreviews(message), ...extraBodyRef.current } };
+          },
         }),
+        onError: rejectSend,
         onData: (part) => {
+          if (part.type === "data-phase" && typeof part.data === "string") setPhase(part.data);
           if (part.type === "data-steer-seen") {
             const { ids, anchor } = part.data as { ids: string[]; anchor: number };
             ids.forEach((id) => seenSteerIds.current.set(id, anchor));
@@ -230,7 +228,32 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
       }),
   );
 
-  const { messages, setMessages, status, sendMessage, stop, error } = useChat({ chat, throttle: WEB_CONFIG.chatThrottleMs });
+  const { messages: local, setMessages, status: ownStatus, sendMessage, stop, error } = useChat({ chat, throttle: WEB_CONFIG.chatThrottleMs });
+  const watching = !!onLiveComplete && ownStatus !== "submitted" && ownStatus !== "streaming";
+  const live = useLiveStream(chatId, initialMessages, watching ? onLiveComplete : undefined);
+  const wasWatching = useRef(watching);
+  const status = watching ? "streaming" : ownStatus;
+  const isLoading = status === "submitted" || status === "streaming";
+  const previous = useRef(initialMessages);
+  const updated = initialMessages && initialMessages !== previous.current && ownStatus === "ready";
+  const adopting = !watching && initialMessages && (wasWatching.current || updated);
+  const current = watching ? live.messages : adopting ? replaceEqualDeep(wasWatching.current ? live.messages : local, initialMessages) : local;
+  const showEmptyState = !!emptyState && current.length === 0 && status !== "submitted";
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom, scrollToTop, scrollToLastMessage } = useChatScroll(showEmptyState);
+  const offset = useRef(historyOffset);
+  if (watching || adopting) offset.current = historyOffset;
+  const history = useHistory(chatId, current, offset.current, collapseCount, scrollRef);
+  const { messages } = history;
+  const replaceHistory = (full: UIMessage[]) => {
+    offset.current = 0;
+    history.reset(full);
+    setMessages(full);
+  };
+  useLayoutEffect(() => {
+    if (adopting) setMessages(current);
+    previous.current = initialMessages;
+    wasWatching.current = watching;
+  }, [adopting, current, watching, initialMessages, setMessages]);
   const sendMessageRef = useRef(sendMessage);
   sendMessageRef.current = sendMessage;
   const messagesRef = useRef(messages);
@@ -238,9 +261,6 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
   const statusRef = useRef(status);
   statusRef.current = status;
 
-  const isLoading = status === "submitted" || status === "streaming";
-  const showEmptyState = !!emptyState && messages.length === 0 && status !== "submitted";
-  const { scrollRef, contentRef, isAtBottom, scrollToBottom, scrollToTop, scrollToLastMessage } = useChatScroll(showEmptyState);
   // An opened chat starts where its last answer begins, not at the bottom of a long reply.
   useLayoutEffect(() => {
     if (messagesRef.current.length > 0) scrollToLastMessage();
@@ -255,7 +275,7 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
     const part = msg.role === "assistant" ? msg.parts.findLast((p) => p.type === CLIENT_TOOL_NAMES.ASK_USER) : undefined;
     return part ? askState(messages, index, readAskUser((part as { input?: unknown }).input), isLoading) : undefined;
   };
-  const firstRow = showAll ? collapse : Math.max(collapse, messages.length - INITIAL_ROWS);
+  const firstRow = Math.max(collapse, history.cursor);
 
   const steeredRef = useRef(steered);
   steeredRef.current = steered;
@@ -269,7 +289,7 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
         const active = document.activeElement;
         if (!IS_IOS && (!active || active === document.body || rootRef.current?.contains(active))) textareaRef.current?.focus();
       }
-      if (status === "submitted") queueHeld.current = false;
+      if (status === "submitted") { queueHeld.current = false; setPhase(""); }
       queueSending.current = false;
       onStatusChangeRef.current?.(status, isLoading ? messagesRef.current : [...messagesRef.current, ...steeredRef.current]);
     }
@@ -290,7 +310,7 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
   // A failed reply keeps its saved tool work, so the run continues from it instead of starting over.
   const hasPartialReply = lastMessage?.role === "assistant" && lastMessage.parts.some((p) => p.type !== "step-start");
   const streamingIdx = status === "streaming" ? messages.findLastIndex((m) => !isSteered(m)) : -1;
-  const canRetry = !readOnly && !inputDisabled && !isLoading;
+  const canRetry = !watching && !readOnly && !inputDisabled && !isLoading;
 
   const handleStop = () => {
     queueHeld.current = true;
@@ -308,24 +328,28 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
     prevInputDisabled.current = inputDisabled;
   }, [inputDisabled]);
 
-  const canSend = !!input.trim() || attachments.length > 0;
-  const canSteer = !!input.trim() && attachments.length === 0;
-
   const dispatch = (text: string, files: Attachment[]) => {
-    scrollToBottom({ animation: "instant" });
-    if (files.length > 0) {
-      // A file-only turn keeps a default instruction so title generation, which keys on a text part, still fires.
-      const dt = new DataTransfer();
-      files.forEach((a) => dt.items.add(a.file));
-      sendMessage({ text: text || "Please analyze the attached file(s).", files: dt.files });
-      files.forEach((a) => a.url && URL.revokeObjectURL(a.url));
-    } else {
-      sendMessage({ text });
+    if (pending.current) return false;
+    const originals = files.map(a => a.file);
+    // Reject obviously oversized requests before reading any files into memory.
+    if (originals.reduce((n, f) => n + 4 * Math.ceil(f.size / 3), 0) > MAX_REQUEST_BYTES) {
+      toast.error(tooLarge);
+      queueHeld.current = true;
+      queueSending.current = false;
+      return false;
     }
+    scrollToBottom({ animation: "instant" });
+    pending.current = { text, files: originals };
+    const dt = originals.length ? new DataTransfer() : undefined;
+    originals.forEach(file => dt?.items.add(file));
+    void sendMessage({ text: text || "Please analyze the attached file(s).", files: dt?.files })
+      .catch(() => { rejectSend(); toast.error("Couldn't prepare this message"); });
+    return true;
   };
 
   const enqueue = (text: string, files: Attachment[]) => {
-    setQueue((q) => [...q, { id: nextQueueId.current++, text, attachments: files }]);
+    setQueue((q) => [...q, { id: nextQueueId.current++, text, attachments: files.map(a => ({ file: a.file, url: null })) }]);
+    return true;
   };
 
   const steer = async (text: string) => {
@@ -339,38 +363,14 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
     else enqueue(text, []);
   };
 
-  // While a reply runs, Send queues the message and Steer hands it to the agent.
-  const handleSubmit = () => {
-    const text = input.trim();
-    if (!canSend || inputDisabled) return;
-    setInput("");
-    setAttachments([]);
-    if (isLoading) {
-      enqueue(text, attachments);
-      return;
-    }
-    dispatch(text, attachments);
-    // On iOS the keyboard would cover the reply as it streams.
-    if (IS_IOS) textareaRef.current?.blur();
-    else textareaRef.current?.focus();
-  };
-
-  const handleSteer = () => {
-    const text = input.trim();
-    if (!canSteer || inputDisabled || !isLoading) return;
-    setInput("");
-    void steer(text);
-  };
-
   const removeQueued = (item: QueuedMessage) => {
     setQueue((q) => q.filter((x) => x.id !== item.id));
-    item.attachments.forEach((a) => a.url && URL.revokeObjectURL(a.url));
   };
 
   const actOnQueued = (item: QueuedMessage) => {
-    setQueue((q) => q.filter((x) => x.id !== item.id));
     if (isLoading) void steer(item.text);
-    else dispatch(item.text, item.attachments);
+    else if (!dispatch(item.text, item.attachments)) return;
+    removeQueued(item);
   };
 
   // The live event can be missed after a reattach, so the saved history decides which steered messages the server kept.
@@ -378,7 +378,7 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
     const anchors = new Map<string, number | undefined>(seenSteerIds.current);
     if (batch.some((m) => !anchors.has(m.id))) {
       try {
-        const saved = await utils.sessions.get.fetch({ id: chatId }, { staleTime: 0 });
+        const saved = await utils.cache.fetchQuery(utils.trpc.sessions.get.queryOptions({ id: chatId }, { staleTime: 0 }));
         if (saved) parseMessages(saved.messagesJson).forEach((m) => m.role === "user" && anchors.set(m.id, anchorOf(m)));
       } catch { /* the live record stays the only source */ }
     }
@@ -402,8 +402,7 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
     if (queueSending.current || !canSendQueued({ status, held: queueHeld.current, queued: queue.length, locked: inputDisabled })) return;
     queueSending.current = true;
     const [next, ...rest] = queue;
-    setQueue(rest);
-    dispatch(next.text, next.attachments);
+    if (dispatch(next.text, next.attachments)) setQueue(rest);
   }); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A pressed option goes out as the person's next message, like a typed one.
@@ -412,7 +411,7 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
     sendMessageRef.current({ text: label });
   }, [scrollToBottom]);
   // The buttons wait while a typed message is queued or on its way, since that message answers the question.
-  const canAnswer = !readOnly && !inputDisabled && queue.length === 0 && steered.length === 0;
+  const canAnswer = !watching && !readOnly && !inputDisabled && queue.length === 0 && steered.length === 0;
 
   const handleContinue = useCallback(() => {
     scrollToBottom({ animation: "instant" });
@@ -423,23 +422,25 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
   const onRetryTruncateRef = useRef(onRetryTruncate);
   onRetryTruncateRef.current = onRetryTruncate;
   const handleRetry = useCallback(async () => {
-    const msgs = messagesRef.current;
+    const msgs = await history.complete();
+    if (!msgs) return;
     const userIdx = msgs.findLastIndex((m) => m.role === "user" && !isSteered(m));
     const msg = msgs[userIdx];
     const text = msg ? textOf(msg) : "";
     if (!text) return;
     // The failed message may be persisted already; trim it server-side too or the re-send duplicates it.
+    let files: FileUIPart[];
     try {
+      files = await resolveFiles(utils, chatId, msg.parts.filter((p): p is FileUIPart => p.type === "file"));
       await onRetryTruncateRef.current?.(userIdx);
     } catch {
       toast.error("Couldn't retry. Try again.");
       return;
     }
-    const files = msg.parts.filter((p): p is FileUIPart => p.type === "file");
-    setMessages(msgs.slice(0, userIdx));
+    replaceHistory(msgs.slice(0, userIdx));
     scrollToBottom({ animation: "instant" });
     sendMessageRef.current({ text, files });
-  }, [setMessages, scrollToBottom]);
+  }, [history, replaceHistory, scrollToBottom, utils, chatId]);
 
   // Retry stays for an error that Continue cannot get past, such as a prompt that is too long.
   const recoverAction = hasPartialReply ? (
@@ -452,46 +453,32 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
   useImperativeHandle(
     ref,
     () => ({
+      completeHistory: history.complete,
       get messages() { return messagesRef.current; },
-      setMessages,
+      setMessages: replaceHistory,
       sendMessage: (msg) => sendMessageRef.current(msg),
       scrollToBottom,
-      scrollToTop,
-      adoptSaved: (msgs) => {
+      scrollToTop: (opts) => { void history.load(true).then(() => requestAnimationFrame(() => scrollToTop(opts))); },
+      adoptSaved: (msgs, start) => {
         // Only a response that is streaming can be lost; a finished or just-sent one keeps its own messages.
         if (statusRef.current !== "streaming") return;
-        stopRef.current.handleStop();
-        setMessages(msgs);
+        // The server already settled this run. Abort only the local reader.
+        offset.current = start;
+        stop();
+        setMessages(replaceEqualDeep(messagesRef.current, msgs));
       },
       get streaming() { return stopRef.current.isLoading; },
       stop: () => stopRef.current.handleStop(),
     }),
-    [setMessages, scrollToBottom, scrollToTop],
+    [setMessages, scrollToBottom, scrollToTop, history],
   );
 
   const composer = !readOnly ? (
     <>
     <QueuedMessages items={queue} running={isLoading} onAct={actOnQueued} onRemove={removeQueued} />
-    <Composer
-      value={input}
-      onChange={setInput}
-      onSubmit={handleSubmit}
-      placeholder={isLoading ? STEER_PLACEHOLDER : placeholder}
-      canSend={canSend}
-      streaming={isLoading}
-      onStop={handleStop}
-      onSteer={handleSteer}
-      canSteer={canSteer}
-      disabled={inputDisabled}
-      attachments={attachments}
-      onAttach={addFiles}
-      onRemoveAttachment={removeAttachment}
-      sources={sources}
-      cost={cost}
-      textareaRef={textareaRef}
-      autoFocus={!IS_IOS}
-      compact={compact}
-    />
+    <Draft chatId={chatId} initialInput={initialInput} attachmentInput={attachmentInput} textareaRef={textareaRef} isLoading={isLoading}
+      inputDisabled={inputDisabled || watching} handleStop={handleStop} placeholder={placeholder} steer={steer}
+      submit={isLoading ? enqueue : dispatch} sources={sources} cost={cost} compact={compact} />
     </>
   ) : null;
 
@@ -513,6 +500,7 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
   return (
     <div ref={rootRef} className={cn("relative flex h-full flex-col", className)} {...dropProps}>
       {dropOverlay}
+      {history.find}
       <Transcript
         scrollRef={scrollRef}
         contentRef={contentRef}
@@ -522,31 +510,34 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
         compact={compact}
         dock={
           <>
-            {isLoading && <ActivityLine message={status === "streaming" ? lastMessage : undefined} />}
-            <FollowUpTimerBar sessionId={chatId} />
+            {isLoading && !(watching && live.over) && <ActivityLine phase={watching ? live.phase : phase} reconnecting={watching && live.reconnecting} message={status === "streaming" ? lastMessage : undefined} />}
+            {messages.length > 0 && <FollowUpTimerBar sessionId={chatId} />}
             {composer ?? readOnlyNotice}
           </>
         }
       >
+        <AttachmentSession.Provider value={chatId}>
         {beforeMessages}
+        {history.marker}
         {messages.length === 0 && status !== "submitted" && (
           emptyHint ?? <p className="py-16 text-center text-sm text-muted-foreground">{placeholder}</p>
         )}
-        {rows.map(({ msg, index, key, last }) => index < firstRow ? null : (
+        {rows.map(({ msg, index, key, last }, i) => index < firstRow && index !== history.target ? null : (
           <MessageRow
-            key={key}
+            key={msg.role === "assistant" && last ? "reply-" + index : key}
             msg={msg}
             msgIndex={index}
+            lastRow={i === rows.length - 1}
             isAnimating={last && index === streamingIdx}
             compact={compact}
             // The pieces before a steered message have no actions of their own; a pending steered message has none yet.
-            renderMessage={last && index < messages.length ? renderMessage : undefined}
+            renderMessage={!watching && last && index < messages.length ? renderMessage : undefined}
             piece={!last}
             ask={askOf(msg, index)}
             onAsk={canAnswer ? handleAsk : undefined}
           />
         ))}
-        {!readOnly && !inputDisabled && needsContinue && (
+        {!watching && !readOnly && !inputDisabled && needsContinue && (
           <NoticeRow action={<Button variant="outline" size="sm" onClick={handleContinue}>Continue</Button>}>
             The reply was interrupted.
           </NoticeRow>
@@ -571,7 +562,94 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
             {error ? errorMessage(error.message) : savedErrorText}
           </NoticeRow>
         )}
+        </AttachmentSession.Provider>
       </Transcript>
     </div>
   );
 });
+
+function Draft({ chatId, initialInput, attachmentInput, textareaRef, isLoading, inputDisabled, handleStop, placeholder, steer, submit, sources, cost, compact }: {
+  chatId: string;
+  initialInput: string;
+  attachmentInput: RefObject<(files: FileList) => void>;
+  textareaRef: RefObject<HTMLTextAreaElement | null>;
+  isLoading: boolean;
+  inputDisabled: boolean;
+  handleStop: () => void;
+  placeholder: string;
+  steer: (text: string) => void;
+  submit: (text: string, files: Attachment[]) => boolean;
+  sources?: ReactNode;
+  cost?: ReactNode;
+  compact: boolean;
+}) {
+  const draft = useDraft(chatId);
+  const [initial, setInitial] = useState(draft ? "" : initialInput);
+  const input = draft?.text ?? initial;
+  const files = draft?.files;
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  useLayoutEffect(() => {
+    const list = (files ?? []).map(file => ({ file, url: file.type.startsWith("image/") ? URL.createObjectURL(file) : null }));
+    setAttachments(list);
+    return () => { for (const a of list) if (a.url) URL.revokeObjectURL(a.url); };
+  }, [files]);
+  const setInput = (text: string) => {
+    setInitial("");
+    saveDraft(chatId, { text, files: files ?? [] });
+  };
+  const addFiles = useCallback((incoming: FileList | File[]) => {
+    const list = Array.from(incoming);
+    const ok = list.filter((f) => isAttachable(f.type) && f.size <= MAX_ATTACH_BYTES);
+    if (ok.length < list.length) toast.error("Some files were skipped", { description: "Unsupported type or over 10 MB." });
+    if (ok.length) saveDraft(chatId, { text: input, files: [...(files ?? []), ...ok] });
+  }, [chatId, input, files]);
+
+  const removeAttachment = (idx: number) => saveDraft(chatId, { text: input, files: (files ?? []).filter((_, i) => i !== idx) });
+
+  const canSend = !!input.trim() || attachments.length > 0;
+  const canSteer = !!input.trim() && attachments.length === 0;
+
+  useLayoutEffect(() => {
+    if (IS_IOS && initialInput) textareaRef.current?.focus();
+  }, [initialInput, textareaRef]);
+  useLayoutEffect(() => {
+    attachmentInput.current = addFiles;
+    return () => { attachmentInput.current = () => {}; };
+  }, [attachmentInput, addFiles]);
+  const handleSubmit = () => {
+    if (!canSend || inputDisabled) return;
+    if (!submit(input.trim(), attachments)) return;
+    setInitial("");
+    saveDraft(chatId);
+    if (isLoading) return;
+    if (IS_IOS) textareaRef.current?.blur();
+    else textareaRef.current?.focus();
+  };
+  const handleSteer = () => {
+    if (!canSteer || inputDisabled || !isLoading) return;
+    setInput("");
+    steer(input.trim());
+  };
+  return (
+    <Composer
+      value={input}
+      onChange={(value) => { if (!input && value) void preloadMarkdown(); setInput(value); }}
+      onSubmit={handleSubmit}
+      placeholder={isLoading ? STEER_PLACEHOLDER : placeholder}
+      canSend={canSend}
+      streaming={isLoading}
+      onStop={handleStop}
+      onSteer={handleSteer}
+      canSteer={canSteer}
+      disabled={inputDisabled}
+      attachments={attachments}
+      onAttach={addFiles}
+      onRemoveAttachment={removeAttachment}
+      sources={sources}
+      cost={cost}
+      textareaRef={textareaRef}
+      autoFocus={!IS_IOS}
+      compact={compact}
+    />
+  );
+}

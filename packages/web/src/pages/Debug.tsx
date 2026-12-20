@@ -1,3 +1,4 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
 import type { FileUIPart, UIMessage } from "ai";
 import { Loader2, Pencil, Trash2 } from "lucide-react";
@@ -5,13 +6,14 @@ import { toast } from "sonner";
 import { DEFAULT_SESSION_TITLE, SESSION_KIND, UNIFIED_SCOPE, compactionUpTo, isAnalysisMessage } from "@tracer-sh/shared";
 import { Button } from "@/components/ui/button";
 import { cn, singleFlight } from "@/lib/utils";
-import { trpc } from "../lib/trpc";
+import { resolveFiles } from "../lib/attachments";
+import { startupDraft } from "../lib/startup-draft";
+import { useTRPC, useRpc } from "../lib/trpc";
 import { parseMessages, useParsedMessages } from "../lib/chat-utils";
 import { useDeleteSession, usePersistedState } from "../lib/hooks";
 import { useOnResume } from "../lib/resume";
 import { sessionKindKey, sessionKindLabel } from "../lib/session-kind";
 import { SessionLoadError } from "../components/chat/SessionLoadError";
-import { LiveStreamView } from "../components/chat/LiveStreamView";
 import { ChatCore, type ChatCoreRef } from "../components/chat/ChatCore";
 import type { RenderView } from "../components/chat/MessageRow";
 import { COLUMN } from "../components/chat/Transcript";
@@ -48,21 +50,22 @@ function CompactBanner({ children, action }: { children: React.ReactNode; action
 }
 
 export function Debug({ sessionId, isNew, onDeleted }: { sessionId: string; isNew: boolean; onDeleted: () => void }) {
+  const trpc = useTRPC();
   // Everyone starts in the cross-provider unified scope; picking a provider is remembered across sessions.
   const [activeProvider, setActiveProvider] = usePersistedState<string>(PROVIDER_KEY, UNIFIED_SCOPE);
 
-  const utils = trpc.useUtils();
-  const markViewed = trpc.sessions.markViewed.useMutation();
+  const utils = useRpc();
+  const markViewed = useMutation(trpc.sessions.markViewed.mutationOptions());
   const deleteSessionById = useDeleteSession({ onDeleted });
   const deleteSession = () => deleteSessionById(sessionId);
 
-  const sessionQuery = trpc.sessions.get.useQuery({ id: sessionId }, { gcTime: 0, enabled: !isNew });
+  const sessionQuery = useQuery(trpc.sessions.get.queryOptions({ id: sessionId, latest: true }, { gcTime: 60_000, enabled: !isNew }));
 
   // Mark the open session viewed whenever the list shows it unread (on select, or when a run finishes here).
-  const listStatus = trpc.sessions.list.useQuery(undefined, { select: (l) => l.find((s) => s.id === sessionId)?.status }).data;
+  const listStatus = useQuery(trpc.sessions.list.queryOptions(undefined, { select: (l) => l.find((s) => s.id === sessionId)?.status })).data;
   useEffect(() => {
     if (!listStatus || listStatus === "idle" || listStatus === "streaming") return;
-    utils.sessions.list.setData(undefined, (prev) => prev?.map((s) => (s.id === sessionId ? { ...s, status: "idle" } : s)));
+    utils.cache.setQueryData(utils.trpc.sessions.list.queryKey(undefined), (prev) => prev?.map((s) => (s.id === sessionId ? { ...s, status: "idle" } : s)));
     markViewed.mutate({ id: sessionId });
   }, [sessionId, listStatus]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -77,15 +80,24 @@ export function Debug({ sessionId, isNew, onDeleted }: { sessionId: string; isNe
   }, []);
   const refetchUntilSettled = useMemo(() => singleFlight(async () => {
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS && !unmounted.current; attempt++) {
+      if (attempt && (await utils.client.sessions.state.query({ id: sessionId }).catch(() => null))?.status === "streaming") {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(500 * 2 ** attempt, 8000)));
+        continue;
+      }
       const { data } = await sessionQuery.refetch();
       if (data && data.status !== "streaming") return;
       await new Promise((resolve) => setTimeout(resolve, Math.min(500 * 2 ** attempt, 8000)));
     }
   }), [sessionQuery.refetch]); // eslint-disable-line react-hooks/exhaustive-deps
-  useOnResume(() => { if (sessionQuery.data?.status === "streaming") void refetchUntilSettled(); });
+  useOnResume(() => {
+    if (sessionQuery.data?.status !== "streaming") return;
+    void utils.client.sessions.state.query({ id: sessionId }).then(state => {
+      if (state?.status !== "streaming") void refetchUntilSettled();
+    }).catch(() => {});
+  });
 
   // Separate from sessions.get so refreshing cost after a stream never unmounts the chat.
-  const costQuery = trpc.sessions.getCost.useQuery({ id: sessionId });
+  const costQuery = useQuery(trpc.sessions.getCost.queryOptions({ id: sessionId }, { enabled: !isNew || !!listStatus }));
   const costBreakdown = useMemo(() => {
     const d = costQuery.data;
     if (!d?.agents?.length) return null;
@@ -93,7 +105,7 @@ export function Debug({ sessionId, isNew, onDeleted }: { sessionId: string; isNe
     return computeCostBreakdown(d.agents, updatedAt ? updatedAt * 1000 : undefined);
   }, [costQuery.data, sessionQuery.data?.updatedAt]);
   const hasCost = !!costBreakdown && (costBreakdown.totalInput > 0 || costBreakdown.totalOutput > 0);
-  const cost = hasCost ? <CostDisplay breakdown={costBreakdown} /> : null;
+  const cost = hasCost ? <CostDisplay breakdown={costBreakdown} timings={costQuery.data?.timings} /> : null;
   const costText = hasCost ? costLabel(costBreakdown) : undefined;
   const scope = useEffectiveScope(activeProvider);
   const sources = <SourcesToggle activeProvider={activeProvider} onToggle={setActiveProvider} />;
@@ -107,40 +119,6 @@ export function Debug({ sessionId, isNew, onDeleted }: { sessionId: string; isNe
     );
   } else if (sessionQuery.isError && !sessionQuery.data) {
     body = <SessionLoadError onRetry={() => void sessionQuery.refetch()} />;
-  } else if (sessionQuery.data?.status === "streaming") {
-    // A compacted session hides its summarized messages here too (display-only).
-    const live = sessionQuery.data;
-    const liveMsgs = initialMessages ?? [];
-    const liveUpTo = live.summary && live.summaryUpTo && live.summaryUpTo <= liveMsgs.length ? live.summaryUpTo : 0;
-    body = (
-      <LiveStreamView
-        key={sessionId}
-        sessionId={sessionId}
-        initialMessages={liveMsgs}
-        collapseCount={liveUpTo}
-        analysisOnlyIndex={liveUpTo > 0 ? liveUpTo : undefined}
-        onComplete={() => void refetchUntilSettled()}
-        header={(running) => (
-          <SessionHeader
-            chatId={sessionId}
-            title={live.title === DEFAULT_SESSION_TITLE ? undefined : live.title}
-            meta={sessionMeta(live.kind, liveMsgs)}
-            cost={costText}
-            streaming={running}
-            postMortemDisabled
-            onCopyText={() => copyText(transcriptOf(live.title, liveMsgs), "Copied as text")}
-            onDelete={deleteSession}
-          />
-        )}
-        beforeMessages={
-          liveUpTo > 0 && live.summary ? (
-            <SessionSummaryBlock summary={live.summary} summarizedCount={liveUpTo} createdAt={live.summaryCreatedAt} readOnly />
-          ) : undefined
-        }
-        sources={sources}
-        cost={cost}
-      />
-    );
   } else if (sessionQuery.data?.kind === SESSION_KIND.IMPORTED) {
     body = (
       <ImportedView
@@ -157,6 +135,8 @@ export function Debug({ sessionId, isNew, onDeleted }: { sessionId: string; isNe
         key={sessionId}
         chatId={sessionId}
         initialMessages={initialMessages}
+        historyOffset={sessionQuery.data?.offset}
+        onLiveComplete={sessionQuery.data?.status === "streaming" ? () => void refetchUntilSettled() : undefined}
         sources={sources}
         cost={cost}
         costText={costText}
@@ -213,6 +193,8 @@ function ImportedView({ sessionId, sessionTitle, initialMessages, onDelete }: Im
 }
 
 interface DebugChatProps {
+  historyOffset?: number;
+  onLiveComplete?: () => void;
   chatId: string;
   initialMessages?: UIMessage[];
   sources: React.ReactNode;
@@ -227,12 +209,21 @@ interface DebugChatProps {
   onDelete: () => void;
 }
 
-function DebugChat({ chatId, initialMessages, sources, cost, costText, activeProvider, sessionTitle, sessionKind, summary, summaryUpTo, summaryCreatedAt, onDelete }: DebugChatProps) {
+function DebugChat({ historyOffset, onLiveComplete, chatId, initialMessages, sources, cost, costText, activeProvider, sessionTitle, sessionKind, summary, summaryUpTo, summaryCreatedAt, onDelete }: DebugChatProps) {
+  const trpc = useTRPC();
+  const [initialInput] = useState(startupDraft.value);
+  useEffect(() => { startupDraft.value = ""; }, []);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<number | null>(null);
-  const [isStreaming, setIsStreaming] = useState(false);
+  const [sending, setIsStreaming] = useState(false);
+  const isStreaming = sending || !!onLiveComplete;
   const [hasMessages, setHasMessages] = useState(!!initialMessages?.length);
+  useEffect(() => {
+    if (!initialMessages) return;
+    setHasMessages(!!initialMessages.length);
+    setHasBoundary(hasCompactBoundary(initialMessages));
+  }, [initialMessages]);
   // Compaction needs a boundary to pick; without one, selection mode would be a dead end.
   const [hasBoundary, setHasBoundary] = useState(() => hasCompactBoundary(initialMessages ?? []));
   const [showOriginals, setShowOriginals] = useState(false);
@@ -242,42 +233,47 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
   const [compacting, setCompacting] = useState<{ upTo: number; count: number } | null>(null);
   const isCompacting = compacting !== null;
   const coreRef = useRef<ChatCoreRef>(null);
-  const hasMarkedViewed = useRef(false);
   // The edited message's attachments, taken when the edit starts and sent again with the new text.
   const editFiles = useRef<FileUIPart[]>([]);
-  const utils = trpc.useUtils();
+  const utils = useRpc();
 
   // A run the server starts here (follow-up timer, API) flips the page to the live stream view.
-  const listStatus = trpc.sessions.list.useQuery(undefined, { select: (l) => l.find((s) => s.id === chatId)?.status }).data;
+  const listStatus = useQuery(trpc.sessions.list.queryOptions(undefined, { select: (l) => l.find((s) => s.id === chatId)?.status })).data;
   // A run the server no longer has can leave the local stream open (the POST connection was lost): adopt the saved messages.
   // Used when the list says the run ended and when the app resumes.
   const reconcile = () => {
-    utils.sessions.get.fetch({ id: chatId }, { staleTime: 0 })
+    utils.cache.fetchQuery(utils.trpc.sessions.get.queryOptions({ id: chatId, latest: true }, { staleTime: 0 }))
       .then((session) => {
-        if (session && session.status !== "streaming") coreRef.current?.adoptSaved(parseMessages(session.messagesJson));
+        if (session && session.status !== "streaming") coreRef.current?.adoptSaved(parseMessages(session.messagesJson), session.offset);
       })
       .catch(() => {});
   };
+  const truncateMessages = useMutation(trpc.sessions.truncateMessages.mutationOptions());
   const prevListStatus = useRef(listStatus);
   useEffect(() => {
     const started = listStatus === "streaming" && prevListStatus.current !== "streaming";
     const ended = listStatus !== "streaming" && prevListStatus.current === "streaming";
     prevListStatus.current = listStatus;
-    if (started && !isStreaming) utils.sessions.get.fetch({ id: chatId }, { staleTime: 0 }).catch(() => {});
-    if (ended && coreRef.current?.streaming) reconcile();
+    if (started && !isStreaming && !coreRef.current?.streaming) utils.cache.fetchQuery(utils.trpc.sessions.get.queryOptions({ id: chatId, latest: true }, { staleTime: 0 })).catch(() => {});
+    if (ended && onLiveComplete) onLiveComplete();
+    else if (ended && coreRef.current?.streaming) reconcile();
   }, [listStatus]); // eslint-disable-line react-hooks/exhaustive-deps
   // The app was suspended or the server connection came back: a run may have started or ended meanwhile.
   // A run the server still has swaps this view for the live stream; one it lost ends the local stream, which can hang open.
-  useOnResume(() => { if (hasMessages) reconcile(); });
-  const markViewed = trpc.sessions.markViewed.useMutation();
-  const truncateMessages = trpc.sessions.truncateMessages.useMutation();
-  const compactMutation = trpc.sessions.compact.useMutation();
-  const updateSummaryMutation = trpc.sessions.updateSummary.useMutation();
-  const clearSummaryMutation = trpc.sessions.clearSummary.useMutation();
+  useOnResume(() => {
+    if (!hasMessages || onLiveComplete || truncateMessages.isPending) return;
+    const saved = utils.cache.getQueryData(utils.trpc.sessions.get.queryKey({ id: chatId, latest: true }));
+    void utils.client.sessions.state.query({ id: chatId }).then((state) => {
+      if (coreRef.current?.streaming ? state?.status !== "streaming" : state?.revision !== saved?.revision || state?.status === "streaming") reconcile();
+    }).catch(() => {});
+  }, chatId);
+  const compactMutation = useMutation(trpc.sessions.compact.mutationOptions());
+  const updateSummaryMutation = useMutation(trpc.sessions.updateSummary.mutationOptions());
+  const clearSummaryMutation = useMutation(trpc.sessions.clearSummary.mutationOptions());
 
   // Drop the summary from the cache (mirrors a server-side clear, e.g. a truncation into the summarized prefix).
   const clearSummaryCache = () => {
-    utils.sessions.get.setData({ id: chatId }, (prev) => (prev ? { ...prev, summary: null, summaryUpTo: null, summaryCreatedAt: null } : prev));
+    utils.cache.setQueryData(utils.trpc.sessions.get.queryKey({ id: chatId, latest: true }), (prev) => (prev ? { ...prev, summary: null, summaryUpTo: null, summaryCreatedAt: null } : prev));
     setShowOriginals(false);
   };
 
@@ -287,21 +283,9 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
     if (res.summaryCleared) clearSummaryCache();
   };
 
-  const titleQuery = trpc.sessions.getTitle.useQuery({ id: chatId }, { enabled: hasMessages });
-  const titlePending = titleQuery.data?.titlePending ?? true;
-  const liveTitle = titleQuery.data?.title ?? sessionTitle;
-  const headerTitle = !titlePending ? titleQuery.data?.title : sessionTitle && sessionTitle !== DEFAULT_SESSION_TITLE ? sessionTitle : undefined;
-
-  const refreshCostData = useCallback(() => {
-    utils.sessions.getCost.invalidate({ id: chatId });
-  }, [utils, chatId]);
-
-  // Title generation is billed after the reply; refresh the cost once the title lands.
-  const prevTitlePending = useRef(titlePending);
-  useEffect(() => {
-    if (prevTitlePending.current && !titlePending) refreshCostData();
-    prevTitlePending.current = titlePending;
-  }, [titlePending, refreshCostData]);
+  const listedTitle = useQuery(trpc.sessions.list.queryOptions(undefined, { select: (l) => l.find((s) => s.id === chatId)?.title })).data;
+  const liveTitle = listedTitle ?? sessionTitle;
+  const headerTitle = liveTitle === DEFAULT_SESSION_TITLE ? undefined : liveTitle;
 
   const handlePostMortem = () => {
     if (!coreRef.current) return;
@@ -320,13 +304,15 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
 
   const handleDeleteConfirm = async () => {
     if (deleteTarget === null || !coreRef.current) return;
+    const full = await coreRef.current.completeHistory();
+    if (!full) return;
     try {
       await truncateTo(deleteTarget);
     } catch (err) {
       toast.error("Couldn't delete the messages", { description: err instanceof Error ? err.message : undefined });
       return;
     }
-    const kept = coreRef.current.messages.slice(0, deleteTarget);
+    const kept = full.slice(0, deleteTarget);
     coreRef.current.setMessages(kept);
     setHasBoundary(hasCompactBoundary(kept));
     setDeleteTarget(null);
@@ -344,13 +330,16 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
   const handleEditSubmit = async (text: string) => {
     if (editingIndex === null || !text.trim() || !coreRef.current || isCompacting) return;
     const trimmed = text.trim();
+    const full = await coreRef.current.completeHistory();
+    if (!full) return;
     try {
+      editFiles.current = await resolveFiles(utils, chatId, editFiles.current);
       await truncateTo(editingIndex);
     } catch (err) {
       toast.error("Couldn't edit the message", { description: err instanceof Error ? err.message : undefined });
       return;
     }
-    coreRef.current.setMessages(coreRef.current.messages.slice(0, editingIndex));
+    coreRef.current.setMessages(full.slice(0, editingIndex));
     setEditingIndex(null);
     coreRef.current.scrollToBottom({ animation: "instant" });
     coreRef.current.sendMessage({ text: trimmed, files: editFiles.current });
@@ -369,18 +358,17 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
     setCompacting({ upTo, count: index + 1 - prior });
     try {
       const result = await compactMutation.mutateAsync({ id: chatId, upToIndex: index });
-      if (utils.sessions.get.getData({ id: chatId })) {
-        utils.sessions.get.setData({ id: chatId }, (prev) => (prev ? { ...prev, ...result } : prev));
+      if (utils.cache.getQueryData(utils.trpc.sessions.get.queryKey({ id: chatId, latest: true }))) {
+        utils.cache.setQueryData(utils.trpc.sessions.get.queryKey({ id: chatId, latest: true }), (prev) => (prev ? { ...prev, ...result } : prev));
       } else {
         // New chat: the query is disabled and uncached, so invalidate() would not refetch.
-        await utils.sessions.get.fetch({ id: chatId }, { staleTime: 0 }).catch(() => {});
+        await utils.cache.fetchQuery(utils.trpc.sessions.get.queryOptions({ id: chatId, latest: true }, { staleTime: 0 })).catch(() => {});
       }
-      utils.sessions.getCost.invalidate({ id: chatId });
       setShowOriginals(false);
     } catch (err) {
       toast.error("Couldn't summarize the conversation", { description: err instanceof Error ? err.message : undefined });
       // The server may still have committed (e.g. the response was lost), so re-sync.
-      utils.sessions.get.fetch({ id: chatId }, { staleTime: 0 }).catch(() => {});
+      utils.cache.fetchQuery(utils.trpc.sessions.get.queryOptions({ id: chatId, latest: true }, { staleTime: 0 })).catch(() => {});
     } finally {
       setCompacting(null);
     }
@@ -389,7 +377,7 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
   const handleSummarySave = async (text: string) => {
     if (isCompacting) throw new Error("A summary is being generated");
     await updateSummaryMutation.mutateAsync({ id: chatId, summary: text });
-    utils.sessions.get.setData({ id: chatId }, (prev) => (prev ? { ...prev, summary: text } : prev));
+    utils.cache.setQueryData(utils.trpc.sessions.get.queryKey({ id: chatId, latest: true }), (prev) => (prev ? { ...prev, summary: text } : prev));
   };
 
   const handleSummaryDelete = () => {
@@ -460,14 +448,17 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
       meta={sessionMeta(sessionKind, initialMessages ?? [])}
       cost={costText}
       streaming={isStreaming}
+      postMortemDisabled={!!onLiveComplete}
       // Post-mortem sends directly, bypassing the disabled composer, so it is blocked mid-compaction too.
       busy={isStreaming || isCompacting}
       onPostMortem={handlePostMortem}
       onCompact={hasBoundary ? () => setSelectingCompact(true) : undefined}
-      onCopyText={() => copyText(transcriptOf(liveTitle ?? "", coreRef.current?.messages ?? []), "Copied as text")}
+      onCopyText={async () => {
+        const messages = await coreRef.current?.completeHistory();
+        if (messages) await copyText(transcriptOf(liveTitle ?? "", messages), "Copied as text");
+      }}
       onDelete={onDelete}
       onTitleClick={() => coreRef.current?.scrollToTop({ animation: "smooth" })}
-      onCostDataReady={refreshCostData}
     >
       {selectingCompact && (
         <CompactBanner action={<Button variant="ghost" size="sm" onClick={() => setSelectingCompact(false)}>Cancel</Button>}>
@@ -489,6 +480,9 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
     <>
       <ChatCore
         ref={coreRef}
+        initialInput={initialInput}
+        onLiveComplete={onLiveComplete}
+        historyOffset={historyOffset}
         chatId={chatId}
         apiEndpoint="/api/chat"
         placeholder={hasMessages ? "Ask a follow-up" : "Describe the problem, paste an error, or drop a screenshot"}
@@ -519,23 +513,15 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
           const loading = status === "submitted" || status === "streaming";
           setIsStreaming(loading);
           if (loading) {
-            hasMarkedViewed.current = false;
             setSelectingCompact(false);
           }
           if (msgs.length > 0) setHasMessages(true);
           setHasBoundary(hasCompactBoundary(msgs));
           if (status === "submitted") {
-            utils.sessions.list.setData(undefined, (prev) => {
+            utils.cache.setQueryData(utils.trpc.sessions.list.queryKey(undefined), (prev) => {
               if (!prev || prev.some((s) => s.id === chatId)) return prev;
               return [{ id: chatId, title: DEFAULT_SESSION_TITLE, status: "streaming", kind: null, activeAt: Math.floor(Date.now() / 1000), titlePending: true, timer: null }, ...prev];
             });
-          }
-          if (status === "ready") {
-            if (!hasMarkedViewed.current) {
-              hasMarkedViewed.current = true;
-              markViewed.mutate({ id: chatId });
-            }
-            refreshCostData();
           }
         }}
         extraBody={activeProvider ? { activeProvider } : undefined}

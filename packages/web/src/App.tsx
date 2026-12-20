@@ -1,4 +1,4 @@
-import { type ComponentType, type CSSProperties, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { type ComponentType, type CSSProperties, Suspense, useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { Loader2 } from "lucide-react";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Shell } from "./components/layout/Shell";
@@ -9,31 +9,36 @@ import { Toaster } from "@/components/ui/sonner";
 import { CopyFromComputerDialog } from "@/components/settings/CopyFromComputerDialog";
 import { AppUpdateOffer } from "./components/layout/AppUpdateOffer";
 import { IS_IOS } from "./lib/platform";
+import { useRpc } from "./lib/trpc";
+import { preloadMarkdown } from "./lib/markdown";
 import { navigate } from "./lib/hooks";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
-// Pages load lazily, then all of them are fetched in the background. A page already fetched renders
-// directly: a lazy one suspends once on first visit, and React holds a revealed fallback for 300ms.
+// Showing a Suspense fallback for a route import can hold a ready page for another 300 ms.
 function lazyPage<P extends object>(load: () => Promise<ComponentType<P>>) {
   let loaded: ComponentType<P> | undefined;
-  const fetchPage = () => load().then((c) => (loaded = c));
-  const Lazy = lazy(() => fetchPage().then((c) => ({ default: c })));
+  let pending: Promise<ComponentType<P>> | undefined;
+  const fetchPage = () => pending ??= load().then(page => loaded = page).finally(() => { pending = undefined; });
   function LoadedPage(props: P) {
-    const [Component] = useState<ComponentType<P>>(() => loaded ?? Lazy);
-    return <Component {...props} />;
+    const [Component, setComponent] = useState(() => loaded);
+    useEffect(() => {
+      if (Component) return;
+      let active = true;
+      void fetchPage().then(page => {
+        if (active) setComponent(() => page);
+      }, error => {
+        if (active) setComponent(() => { throw error; });
+      });
+      return () => { active = false; };
+    }, [Component]);
+    return Component ? <Component {...props} /> : <PageFallback />;
   }
-  return Object.assign(LoadedPage, { preload: () => void fetchPage().catch(() => {}) });
+  return Object.assign(LoadedPage, { preload: () => { if (!loaded) void fetchPage().catch(() => {}); } });
 }
 
 const Debug = lazyPage(() => import("./pages/Debug").then((m) => m.Debug));
 const Settings = lazyPage(() => import("./pages/Settings").then((m) => m.Settings));
 const Monitors = lazyPage(() => import("./pages/Monitors").then((m) => m.Monitors));
-
-function preloadPages() {
-  const load = () => [Debug, Settings, Monitors].forEach((p) => p.preload());
-  if ("requestIdleCallback" in window) window.requestIdleCallback(load, { timeout: 3000 });
-  else setTimeout(load, 1000);
-}
 
 const validPages = new Set<string>(["debug", "settings", "monitors"]);
 
@@ -64,6 +69,10 @@ function getRouteSnapshot(): RouteState {
   return cachedRoute;
 }
 
+const routes = { debug: Debug, settings: Settings, monitors: Monitors };
+routes[cachedRoute.page].preload();
+if (cachedRoute.sessionId || cachedRoute.builderSessionId) void preloadMarkdown();
+
 function subscribe(cb: () => void) {
   window.addEventListener("popstate", cb);
   return () => window.removeEventListener("popstate", cb);
@@ -82,18 +91,28 @@ export function App() {
     builderSessionId: currentBuilderSessionId,
   } = useSyncExternalStore(subscribe, getRouteSnapshot);
 
-  useEffect(preloadPages, []);
+  const [newSessionId, setNewSessionId] = useState<string | null>(null);
+  const utils = useRpc();
+  useEffect(() => {
+    const id = currentBuilderSessionId ?? currentSessionId;
+    if (!id || id === newSessionId) return;
+    void preloadMarkdown();
+    void utils.cache.fetchQuery(utils.trpc.sessions.get.queryOptions({ id, latest: true })).then((data) => {
+      if (data?.messagesJson.includes('"beginTimeSeconds"')) void import("./components/charts/ChartView");
+    }).catch(() => {});
+  }, [currentBuilderSessionId, currentSessionId, utils, newSessionId]);
 
   const goToPage = useCallback((page: Page) => {
+    routes[page].preload();
     navigate(page === "debug" ? "/" : `/${page}`);
   }, []);
 
   const selectSession = useCallback((id: string) => {
+    Debug.preload();
     navigate(`/debug/${id}`);
   }, []);
 
   // A brand-new chat skips loading a session that doesn't exist yet; any later visit loads it.
-  const [newSessionId, setNewSessionId] = useState<string | null>(null);
   const startNewSession = useCallback((replace = false) => {
     const id = crypto.randomUUID();
     setNewSessionId(id);

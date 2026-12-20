@@ -1,6 +1,7 @@
 import { substituteWindow, unixNow } from "@tracer-sh/shared";
 import type { ProviderRegistry } from "../providers/registry.js";
 import { CONFIG } from "../config.js";
+import { providerRead } from "../tools/tool-gate.js";
 import { withTimeout } from "../lib/with-timeout.js";
 import { requireTimeRangePlaceholders } from "../tools/query-validation.js";
 import { toChartRows } from "../providers/posthog/posthog-formatter.js";
@@ -41,18 +42,27 @@ const BANNED_CLAUSES: Array<[RegExp, string]> = [
   [/\bCOMPARE\s+WITH\b/i, "COMPARE WITH"],
 ];
 
+type QueryProvider = { executeRawQuery(query: string, signal?: AbortSignal): Promise<unknown> };
+
+export async function monitorQuery(provider: QueryProvider, query: string, label: string) {
+  const controller = new AbortController();
+  try {
+    const read = providerRead(provider, controller.signal, () => provider.executeRawQuery(query, controller.signal));
+    return await withTimeout(read, CONFIG.monitorQueryTimeoutMs, label);
+  } catch (error) {
+    controller.abort();
+    throw error;
+  }
+}
+
 async function validateChartQuery(
-  provider: { executeRawQuery(query: string): Promise<unknown> },
+  provider: QueryProvider,
   chartQuery: string,
   end: number,
 ): Promise<string | null> {
   let rows: unknown;
   try {
-    rows = await withTimeout(
-      provider.executeRawQuery(substituteWindow("posthog", chartQuery, end - CHART_VALIDATION_SECONDS, end)),
-      CONFIG.monitorQueryTimeoutMs,
-      "monitor chart validation",
-    );
+    rows = await monitorQuery(provider, substituteWindow("posthog", chartQuery, end - CHART_VALIDATION_SECONDS, end), "monitor chart validation");
   } catch (err) {
     return `chartQuery failed: ${err instanceof Error ? err.message : String(err)}`;
   }
@@ -94,18 +104,14 @@ export function checkDraft(draft: MonitorDraft): { condition: Condition } | { er
 /** Runs the query over the window a real check would use, and tells what the condition makes of it. */
 async function sampleDraft(providers: ProviderRegistry, draft: MonitorDraft, condition: Condition): Promise<ValidationResult | { error: string }> {
   const providerName = draft.provider as MonitorProvider;
-  await providers.whenLoaded();
+  await providers.whenLoaded(providerName);
   const provider = providers.getProvider(providerName);
   if (!provider?.connected) return { error: `${PROVIDER_LABELS[providerName]} is not connected.` };
 
   const { start, end } = openWindow(null, draft.frequencySeconds, unixNow(), ingestLagSeconds(draft.query))!;
   let result: unknown;
   try {
-    result = await withTimeout(
-      provider.executeRawQuery(substituteWindow(providerName, draft.query, start, end)),
-      CONFIG.monitorQueryTimeoutMs,
-      "monitor validation",
-    );
+    result = await monitorQuery(provider, substituteWindow(providerName, draft.query, start, end), "monitor validation");
   } catch (err) {
     return { error: `Query failed: ${err instanceof Error ? err.message : String(err)}` };
   }

@@ -1,4 +1,6 @@
-import { memo, startTransition, useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { preloadMarkdown } from "../../lib/markdown";
+import { memo, useRef, useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -7,11 +9,12 @@ import { SidebarGroup, SidebarGroupLabel, SidebarMenu, SidebarMenuButton, Sideba
 import { formatClock, formatShortDate } from "../../lib/format";
 import { useDeleteSession, usePersistedState } from "../../lib/hooks";
 import { sessionKindKey, sessionKindLabel, type SessionKindKey } from "../../lib/session-kind";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { ShrinkingBar } from "../chat/FollowUpTimerBar";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { MoreActionsMenu } from "../common/MoreActionsMenu";
 import { SegmentedControl } from "../common/SegmentedControl";
+import { useNear } from "../../lib/visibility";
 import { IS_IOS } from "../../lib/platform";
 
 type Filter = "all" | Exclude<SessionKindKey, "imported">;
@@ -58,8 +61,9 @@ interface RecentSessionsProps {
 }
 
 export const RecentSessions = memo(function RecentSessions({ currentSessionId, onSelectSession, onDeleted }: RecentSessionsProps) {
+  const trpc = useTRPC();
   // Live updates arrive over the session change stream; focus refetch is only a safety net.
-  const sessionsQuery = trpc.sessions.list.useQuery(undefined, { refetchOnWindowFocus: true });
+  const sessionsQuery = useQuery(trpc.sessions.list.queryOptions(undefined, { refetchOnWindowFocus: true }));
   const deleteSession = useDeleteSession({ onDeleted });
   const [storedFilter, setFilter] = usePersistedState<Filter>("tracer:sidebarFilter", "all");
   // A saved value can name a filter this build no longer offers.
@@ -82,12 +86,12 @@ export const RecentSessions = memo(function RecentSessions({ currentSessionId, o
     setRowLimit(FIRST_ROWS);
     setFilter(next);
   };
+  const { ref: next, near } = useNear<HTMLButtonElement>(300, false, rowLimit < visible.length);
+  const more = () => setRowLimit((limit) => limit + FIRST_ROWS);
   useEffect(() => {
-    if (rowLimit >= visible.length) return;
-    const timer = setTimeout(() => startTransition(() => setRowLimit(Infinity)), 0);
-    return () => clearTimeout(timer);
-  }, [rowLimit, visible.length]);
-  const shown = rowLimit < visible.length ? visible.slice(0, rowLimit) : visible;
+    if (near && rowLimit < visible.length) more();
+  }, [near, visible.length]);
+  const shown = rowLimit < visible.length ? visible.filter((row, i) => i < rowLimit || row.id === currentSessionId) : visible;
 
   return (
     <SidebarGroup className="px-3">
@@ -122,6 +126,9 @@ export const RecentSessions = memo(function RecentSessions({ currentSessionId, o
           </section>
         );
       })}
+      {rowLimit < visible.length && (
+        <Button ref={next} variant="ghost" size="sm" onClick={more}>More investigations</Button>
+      )}
       {sessionsQuery.isPending && (
         <div className="mt-2 space-y-2 px-2" role="status" aria-label="Loading investigations">
           {[0, 1, 2, 3, 4].map((i) => <Skeleton key={i} className="h-9 w-full" />)}
@@ -160,6 +167,16 @@ interface SessionRowProps {
 
 const SessionRow = memo(function SessionRow({ session: s, day, active, animateIn, onSelect, onDelete }: SessionRowProps) {
   // Captured at mount so the classes stay stable and each animation plays once.
+  const utils = useRpc();
+  const hover = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancel = () => clearTimeout(hover.current);
+  useEffect(() => cancel, []);
+  const prefetch = () => {
+    cancel();
+    if (active || s.status === "streaming") return;
+    void preloadMarkdown();
+    void utils.cache.prefetchQuery(utils.trpc.sessions.get.queryOptions({ id: s.id, latest: true }));
+  };
   const [enter] = useState(animateIn);
   const [firstTitle] = useState(s.title);
   const running = s.status === "streaming";
@@ -168,7 +185,8 @@ const SessionRow = memo(function SessionRow({ session: s, day, active, animateIn
 
   return (
     <SidebarMenuItem className={cn(enter && "animate-row-in")}>
-      <SidebarMenuButton size="lg" isActive={active} onClick={() => onSelect(s.id)} className="h-auto items-start gap-0 py-1.5 pl-0">
+      <SidebarMenuButton onPointerEnter={() => { hover.current = setTimeout(prefetch, 120); }} onPointerLeave={cancel}
+        onTouchStart={prefetch} onFocus={prefetch} size="lg" isActive={active} onClick={() => onSelect(s.id)} className="h-auto items-start gap-0 py-1.5 pl-0">
         <span className="flex h-5 w-8 shrink-0 items-center justify-center" aria-hidden="true">
           {(unread || running) && <span className={cn("size-1.5 rounded-full bg-primary", running && "animate-pulse-dot")} />}
         </span>

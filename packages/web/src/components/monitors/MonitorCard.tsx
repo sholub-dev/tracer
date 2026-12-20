@@ -1,3 +1,4 @@
+import { useMutation } from "@tanstack/react-query";
 import { memo, useState } from "react";
 import { AlertTriangle, ChevronDown, GripVertical } from "lucide-react";
 import { toast } from "sonner";
@@ -15,7 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc, type RouterOutputs } from "../../lib/trpc";
 import { formatFrequency } from "../../lib/monitor-utils";
 import { formatTime } from "../../lib/format";
 import { providerLabel } from "../../lib/providers";
@@ -23,11 +24,11 @@ import { QueryBlock } from "../chat/ToolParts";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { MoreActionsMenu } from "../common/MoreActionsMenu";
 import { ProviderDot } from "../common/ProviderDot";
+import { useNear } from "../../lib/visibility";
 import { MonitorChart } from "./MonitorChart";
 import { MonitorTriggers } from "./MonitorTriggers";
 
-type Utils = ReturnType<typeof trpc.useUtils>;
-type MonitorRow = NonNullable<ReturnType<Utils["monitors"]["list"]["getData"]>>[number];
+type MonitorRow = RouterOutputs["monitors"]["list"][number];
 type MonitorState = "active" | "silent" | "paused";
 
 const STATES: { value: MonitorState; label: string; description: string; dot: string }[] = [
@@ -74,20 +75,22 @@ export const MonitorCard = memo(function MonitorCard({
   monitor, since, rangeLabel, spanClass, isDragging, isTarget, resizeActive,
   onNavigate, onEdit, onDragStartId, onDragEnd, onOverId, onDropId, onResizeStart,
 }: MonitorCardProps) {
+  const trpc = useTRPC();
   const [queryOpen, setQueryOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const utils = trpc.useUtils();
+  const { ref: card, near } = useNear<HTMLElement>(160);
+  const utils = useRpc();
   const onError = (e: { message: string }) => {
     toast.error(e.message);
-    utils.monitors.list.invalidate();
+    utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter());
   };
-  const toggleRun = trpc.monitors.toggleEnabled.useMutation({ onError, onSuccess: () => utils.monitors.list.invalidate() });
+  const toggleRun = useMutation(trpc.monitors.toggleEnabled.mutationOptions({ onError, onSuccess: () => utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter()) }));
   // Both toggles refetch on success: one change can fire both, and the later refetch must win.
-  const toggleAlert = trpc.monitors.setAlertEnabled.useMutation({ onError, onSuccess: () => utils.monitors.list.invalidate() });
-  const remove = trpc.monitors.delete.useMutation({
-    onSuccess: () => { utils.monitors.list.invalidate(); toast("Monitor deleted"); },
+  const toggleAlert = useMutation(trpc.monitors.setAlertEnabled.mutationOptions({ onError, onSuccess: () => utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter()) }));
+  const remove = useMutation(trpc.monitors.delete.mutationOptions({
+    onSuccess: () => { utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter()); toast("Monitor deleted"); },
     onError: (e) => toast.error(e.message),
-  });
+  }));
 
   const state = stateOf(monitor);
   const stateInfo = STATES.find((s) => s.value === state)!;
@@ -102,7 +105,7 @@ export const MonitorCard = memo(function MonitorCard({
     if (next === state) return;
     const run = next !== "paused";
     const alert = next === "active";
-    utils.monitors.list.setData(undefined, (rows) => rows?.map((m) => (
+    utils.cache.setQueryData(utils.trpc.monitors.list.queryKey(undefined), (rows) => rows?.map((m) => (
       m.id === monitor.id ? { ...m, enabled: run ? 1 : 0, alertEnabled: run ? (alert ? 1 : 0) : m.alertEnabled } : m
     )));
     const calls: Promise<unknown>[] = [];
@@ -113,7 +116,7 @@ export const MonitorCard = memo(function MonitorCard({
   };
 
   return (
-    <article
+    <article ref={card}
       id={`monitor-${monitor.id}`}
       aria-labelledby={`monitor-${monitor.id}-name`}
       onDragOver={(e) => { e.preventDefault(); onOverId(monitor.id); }}
@@ -215,7 +218,7 @@ export const MonitorCard = memo(function MonitorCard({
         )}
       </div>
 
-      <MonitorChart
+      {near ? <MonitorChart
         provider={monitor.provider}
         query={monitor.query}
         condition={monitor.condition}
@@ -223,10 +226,10 @@ export const MonitorCard = memo(function MonitorCard({
         lastRunAt={monitor.lastRunAt}
         since={since}
         className="border-t-0 px-4 pt-0 pb-3"
-      />
+      /> : <div className="h-56" />}
 
       <div className="mt-auto border-t px-2 py-1.5">
-        <MonitorTriggers monitorId={monitor.id} lastRunAt={monitor.lastRunAt} since={since} rangeLabel={rangeLabel} onNavigate={onNavigate} />
+        {near ? <MonitorTriggers monitorId={monitor.id} lastRunAt={monitor.lastRunAt} since={since} rangeLabel={rangeLabel} onNavigate={onNavigate} /> : <div className="h-8" />}
       </div>
 
       <Dialog open={queryOpen} onOpenChange={setQueryOpen}>

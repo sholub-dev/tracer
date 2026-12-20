@@ -23,7 +23,7 @@ function outputText(output: Output): string | undefined {
 function stub(id: string, title: string, query: string, text: string): string {
   const body = text.startsWith(WRAPPER) ? text.slice(WRAPPER.length) : text;
   const first = body.split("\n").slice(0, STUB_LINES).join("\n").slice(0, STUB_CHARS);
-  return `Cut from the context to save space. Call read_result with id "${id}" to read it whole before you cite its numbers. ${title}${query ? ` (query: ${query.slice(0, QUERY_CHARS)})` : ""}: ${text.split("\n").length} lines. First lines:\n${first}`;
+  return `Cut from the context to save space. Call read_result with id "${id}" to inspect exact rows before citing numbers. Follow any continuation. ${title}${query ? ` (query: ${query.slice(0, QUERY_CHARS)})` : ""}: ${text.split("\n").length} lines. First lines:\n${first}`;
 }
 
 /**
@@ -38,6 +38,23 @@ export function maskContext(messages: ModelMessage[], questionStart: number, ori
   const titles = new Map<string, string>();
   const queries = new Map<string, string>();
   const issuedAt = new Map<string, number>();
+  // Cap only the repeated context footprint. A single new observation always
+  // reaches the model intact. Retain the most recent readings at stable boundaries.
+  let remaining: number = CONFIG.contextResultBytes;
+  const compact = new Set<string>();
+  const bytes = new TextEncoder();
+  for (let i = messages.length - 1; i >= questionStart && i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role !== "tool") continue;
+    for (const part of msg.content) {
+      if (!isResult(part) || KEPT_TOOLS.has(part.toolName)) continue;
+      const text = outputText(part.output);
+      if (!text || text.length < contextMaskMinChars) continue;
+      const size = bytes.encode(text).length;
+      if (remaining < size && remaining !== CONFIG.contextResultBytes) compact.add(part.toolCallId);
+      else remaining -= size;
+    }
+  }
   let k = -1;
   messages.forEach((m, i) => {
     if (m.role !== "assistant" || typeof m.content === "string") return;
@@ -64,7 +81,7 @@ export function maskContext(messages: ModelMessage[], questionStart: number, ori
         changed = true;
         return { ...p, output: { type: "json" as const, value: rest } };
       }
-      if (at === undefined || (at >= 0 && at >= watermark)) return p;
+      if (at === undefined || (at >= 0 && at >= watermark && !compact.has(p.toolCallId))) return p;
       const text = outputText(p.output);
       if (text === undefined || text.length < contextMaskMinChars) return p;
       originals.set(p.toolCallId, text);

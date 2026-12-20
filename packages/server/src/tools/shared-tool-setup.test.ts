@@ -50,7 +50,7 @@ test("the Steps per answer setting is the step limit and the number in the promp
 test("the step limit falls back to the default when the setting is unset", async () => {
   const setup = await collectBaseTools(fakeRegistry([provider]), memoryDb(), undefined, "unified");
   assert.equal(setup.maxSteps, DEFAULTS.directModeMaxSteps);
-  assert.match(setup.systemPrompt!, new RegExp(`maximum of ${DEFAULTS.directModeMaxSteps} steps`));
+  assert.doesNotMatch(setup.systemPrompt!, /maximum of \d+ steps/);
 });
 
 test("a configured ticket integration cannot supply evidence or instructions", async () => {
@@ -111,4 +111,20 @@ test("multiple telemetry readers can coexist, with no catalog, unrelated provide
   assert.doesNotMatch(setup.systemPrompt!, /Telemetry for source/);
   const scoped = await collectBaseTools(registry, memoryDb(), undefined, "direct", "newrelic");
   assert.deepEqual(Object.keys(scoped.tools), ["newrelic_read"]);
+});
+
+test("a late source joins only the selected investigation and contributes only approved reads", async () => {
+  const late = { type: "posthog", connected: false, getChatTools: () => ({
+    tools: { history: diagnosticRead({}), write: {} }, promptFragments: ["new reader"],
+  }) };
+  const registry = fakeRegistry([provider, late]);
+  const all = await collectBaseTools(registry, memoryDb(), undefined, "unified");
+  const direct = await collectBaseTools(registry, memoryDb(), undefined, "direct", "newrelic");
+  assert.ok("wait_for_source" in all.tools);
+  assert.equal(direct.takeReady, undefined);
+  assert.deepEqual(all.takeReady?.().tools, {});
+  late.connected = true;
+  assert.deepEqual(Object.keys(all.takeReady!().tools), ["history"]);
+  assert.equal(all.toolProviders?.get("history"), late);
+  assert.deepEqual(all.takeReady?.().tools, {});
 });

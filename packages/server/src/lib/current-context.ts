@@ -20,7 +20,7 @@ export async function getTimezone(db?: Db): Promise<string> {
   return DEFAULTS.timezone;
 }
 
-function formatNow(timezone: string, withTime: boolean): string {
+function formatNow(timezone: string, withTime: boolean, at = Date.now()): string {
   return new Intl.DateTimeFormat("en-US", {
     timeZone: timezone,
     weekday: "long",
@@ -28,24 +28,24 @@ function formatNow(timezone: string, withTime: boolean): string {
     month: "long",
     day: "numeric",
     ...(withTime && { hour: "2-digit", minute: "2-digit", timeZoneName: "short" }),
-  }).format(new Date());
+  }).format(new Date(at));
 }
 
 /** System-prompt block with today's date and the user's timezone rules; no clock time, so the prompt prefix stays cacheable all day. */
-export async function getCurrentDateBlock(db?: Db, providerTypes: readonly string[] = []): Promise<string> {
-  const timezone = await getTimezone(db);
+export async function getCurrentDateBlock(db?: Db, providerTypes: readonly string[] = [], zone?: string, at?: number): Promise<string> {
+  const timezone = zone ?? await getTimezone(db);
   const lines = [
     providerTypes.includes("newrelic") && `\n- New Relic: queries run WITH TIMEZONE '${timezone}' automatically, so literal times (SINCE '2026-01-15 14:00') and results are in the user's timezone.`,
     providerTypes.includes("posthog") && `\n- PostHog: filter and show times in the user's timezone with toTimeZone(timestamp, '${timezone}').`,
   ].filter(Boolean).join("");
   return `## Current Date
-${formatNow(timezone, false)}. The exact current time is given with the user's latest message.
+${formatNow(timezone, false, at)}. The exact current time is given with the user's latest message.
 
 The user's timezone is ${timezone}. For dated instants use the local clock and zone label at the event date, accounting for daylight saving. Preserve the original clock and zone when a date or offset is missing.${lines}`;
 }
 
-export async function getCurrentTimeText(db?: Db): Promise<string> {
-  return `[Current date and time: ${formatNow(await getTimezone(db), true)}]`;
+export async function getCurrentTimeText(db?: Db, zone?: string): Promise<string> {
+  return `[Current date and time: ${formatNow(zone ?? await getTimezone(db), true)}]`;
 }
 
 export function formatLocalTime(seconds: number, timeZone: string): string {

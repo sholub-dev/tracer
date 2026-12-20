@@ -1,6 +1,6 @@
 import { deflateSync, inflateSync, strFromU8, strToU8 } from "fflate";
 import type { UIMessage } from "ai";
-import { isPlainObject } from "@tracer-sh/shared";
+import { isPlainObject, turnStart } from "@tracer-sh/shared";
 import { fromBase64Url, toBase64Url } from "./base64.js";
 
 export const PACKED_PREFIX = "z1:";
@@ -50,11 +50,48 @@ export function encodeMessages(messages: UIMessage[]): string {
   return PACKED_PREFIX + toBase64Url(deflateSync(strToU8(JSON.stringify(capQueryRows(messages)))));
 }
 
-export const isPacked = (text: string) => text.startsWith(PACKED_PREFIX);
+const PARTS = "z2:";
+export const isPacked = (text: string) => text.startsWith(PACKED_PREFIX) || text.startsWith(PARTS);
 
-/** The messages as a JSON string. Reads packed text and legacy plain JSON. */
+async function pack(messages: UIMessage[]) {
+  const bytes = strToU8(JSON.stringify(capQueryRows(messages)));
+  if (bytes.length >= 64_000 && typeof CompressionStream !== "undefined") {
+    try {
+      const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+      return toBase64Url(new Uint8Array(await new Response(stream).arrayBuffer()));
+    } catch { /* older WebKit has no raw deflate */ }
+  }
+  return toBase64Url(deflateSync(bytes));
+}
+
+// The immutable prefix is compressed once per run. Each SQLite write remains a self-contained atomic checkpoint.
+// The small directory allows a latest-turn read without inflating older results.
+export async function turnEncoder(initial: UIMessage[]) {
+  const offset = Math.max(0, turnStart(initial) - 1);
+  if (!offset) return async (messages: UIMessage[]) => PACKED_PREFIX + await pack(messages);
+  const prefix = initial.slice(0, offset);
+  const directory = prefix.map(({ id, role }) => ({ id, role, parts: [] }));
+  const fixed = PARTS + await pack(directory) + ":" + await pack(prefix) + ":";
+  return async (messages: UIMessage[]) => fixed + await pack(messages.slice(offset));
+}
+
+const unpack = (part: string) => strFromU8(inflateSync(fromBase64Url(part)));
+
+export function latestMessages(text: string) {
+  if (!text.startsWith(PARTS)) return;
+  const [, directory, , tail] = text.split(":");
+  const headers = JSON.parse(unpack(directory)) as UIMessage[];
+  return { offset: headers.length, messages: [...headers, ...JSON.parse(unpack(tail))] as UIMessage[] };
+}
+
 export function decodeMessagesJson(text: string): string {
-  return isPacked(text) ? strFromU8(inflateSync(fromBase64Url(text.slice(PACKED_PREFIX.length)))) : text;
+  if (text.startsWith(PARTS)) {
+    const [, , prefix, tail] = text.split(":");
+    const first = unpack(prefix);
+    const last = unpack(tail);
+    return first === "[]" ? last : last === "[]" ? first : first.slice(0, -1) + "," + last.slice(1);
+  }
+  return text.startsWith(PACKED_PREFIX) ? unpack(text.slice(PACKED_PREFIX.length)) : text;
 }
 
 export function decodeMessages(text: string): UIMessage[] {

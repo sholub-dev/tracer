@@ -1,9 +1,10 @@
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogle } from "@ai-sdk/google";
 import type { LanguageModel, streamText } from "ai";
-import { readProviderConfig, readAppSetting } from "../db/config-reader.js";
+import { readProviderConfig, readAppSettings } from "../db/config-reader.js";
 import type { Db } from "../db/driver.js";
 import { isTransientError } from "../lib/transient.js";
+import { ensureSdkAbortSignals } from "../lib/timeout-signal.js";
 import { CONFIG, DEFAULTS, ENV, SETTINGS_KEYS, type ModelConfig } from "../config.js";
 
 export type { ModelConfig };
@@ -15,6 +16,7 @@ let llmFetch: typeof fetch | undefined;
 
 /** Sends LLM API calls through `fetch` instead of the global one. The iOS app passes the WebView fetch, which streams. */
 export function setLlmFetch(fetchImpl: typeof fetch): void {
+  ensureSdkAbortSignals();
   llmFetch = withRetryableFailures(fetchImpl);
 }
 
@@ -99,17 +101,17 @@ export function utilityProviderOptions(resolved: Pick<ResolvedModel, "provider" 
   return undefined;
 }
 
-async function getProviderOptions(db: Db, provider: string, modelId: string): Promise<ProviderOptions | undefined> {
+function getProviderOptions(settings: Record<string, unknown>, provider: string, modelId: string): ProviderOptions | undefined {
   // Vertex serves the same Gemini models; it reads provider options under the `vertex`
   // namespace rather than `google`.
   if ((provider === "google" || provider === "google-vertex") && CONFIG.thinkingModels.has(modelId)) {
-    const stored = await readAppSetting<number>(db, SETTINGS_KEYS.thinkingBudgetGoogle) ?? DEFAULTS.thinkingBudgetGoogle;
+    const stored = (settings[SETTINGS_KEYS.thinkingBudgetGoogle] as number | undefined) ?? DEFAULTS.thinkingBudgetGoogle;
     const budget = /-pro\b/.test(modelId) ? Math.max(UTILITY_GOOGLE_THINKING_BUDGET, stored) : stored;
     const thinkingConfig = { thinkingBudget: budget, includeThoughts: true };
     return provider === "google-vertex" ? { vertex: { thinkingConfig } } : { google: { thinkingConfig } };
   }
   if (provider === "anthropic") {
-    const budget = await readAppSetting<number>(db, SETTINGS_KEYS.thinkingBudgetAnthropic) ?? DEFAULTS.thinkingBudgetAnthropic;
+    const budget = (settings[SETTINGS_KEYS.thinkingBudgetAnthropic] as number | undefined) ?? DEFAULTS.thinkingBudgetAnthropic;
     // A zero budget means thinking off — "enabled with 0 tokens" is rejected by the API.
     if (budget <= 0) return undefined;
     return { anthropic: { thinking: { type: "enabled", budgetTokens: Math.max(ANTHROPIC_MIN_THINKING_BUDGET, budget) } } };
@@ -119,10 +121,12 @@ async function getProviderOptions(db: Db, provider: string, modelId: string): Pr
 
 /** The single model setting: chat, provider agents, and utility agents all resolve here. */
 export async function resolveModel(db: Db): Promise<ResolvedModel | { error: string }> {
-  const config = await readAppSetting<ModelConfig>(db, SETTINGS_KEYS.chatModel) ?? CONFIG.defaultChatModel;
+  ensureSdkAbortSignals();
+  const settings = await readAppSettings(db, [SETTINGS_KEYS.chatModel, SETTINGS_KEYS.thinkingBudgetGoogle, SETTINGS_KEYS.thinkingBudgetAnthropic]);
+  const config = (settings[SETTINGS_KEYS.chatModel] as ModelConfig | undefined) ?? CONFIG.defaultChatModel;
   const factory = LLM_FACTORIES[config.provider];
   if (!factory) return { error: `Unknown LLM provider: ${config.provider}` };
   const builder = await factory(await readProviderConfig(db, config.provider));
   if (typeof builder !== "function") return builder;
-  return { model: builder(config.modelId), provider: config.provider, modelId: config.modelId, providerOptions: await getProviderOptions(db, config.provider, config.modelId) };
+  return { model: builder(config.modelId), provider: config.provider, modelId: config.modelId, providerOptions: getProviderOptions(settings, config.provider, config.modelId) };
 }

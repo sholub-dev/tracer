@@ -14,7 +14,7 @@ test("a result over the text budget keeps whole rows and says how to see the res
   const rows = Array.from({ length: 100 }, (_, i) => ({ facet: `f${i}`, text: "x".repeat(900) }));
   const out = formatNrqlCsv(rows);
   assert.ok(out.length < 31000);
-  assert.match(out, /\(Showing 33 of 100 rows: the rest do not fit the 30000-character result cap\. To see them, narrow the WHERE clause, the window or the LIMIT, or aggregate\.\)$/);
+  assert.match(out, /\(Showing 33 of 100 rows: the rest do not fit the 30000-character result cap\. Use read_result for saved rows, or narrow the query\.\)$/);
 });
 
 test("keyset and SHOW EVENT TYPES results are never cut by rows", () => {
@@ -57,7 +57,7 @@ test("non-integers never round to an integer-looking value", () => {
   assert.equal(formatNrqlCsv([{ a: 0.9996 }]), "a: 0.9996");
   assert.equal(formatNrqlCsv([{ a: 99.996 }]), "a: 99.996");
   assert.equal(formatNrqlCsv([{ a: 3.9 }]), "a: 3.9");
-  assert.equal(formatNrqlCsv([{ a: 12345.67 }]), "a: 12345.7");
+  assert.equal(formatNrqlCsv([{ a: 12345.67 }]), "a: 12345.67");
 });
 
 test("a histogram of plain numbers prints bucket indexes", () => {
@@ -121,7 +121,7 @@ test("a thinned timeseries keeps first, last, peak, low and gap buckets in time 
   const out = formatNrqlCsv(series(1000, (i) => (i === 313 ? 1000 : i === 727 ? -5 : i === 501 ? null : 10)));
   for (const t of ["t000,", "t999,", "t313,1000", "t727,-5", "t501,null"]) assert.ok(out.includes(t), t);
   assert.ok(out.indexOf("t313,") < out.indexOf("t727,"));
-  assert.match(out, /\(Showing \d+ of 1000 buckets: about 1 in 3 points, .*Query a narrower window to see every bucket\.\)$/);
+  assert.match(out, /\(Showing \d+ of 1000 buckets: about 1 in 3 points, .*Use read_result for saved buckets, or query a narrower window\.\)$/);
 });
 
 test("a thinned timeseries keeps the peak of object members", () => {
@@ -257,4 +257,15 @@ test("a faceted timeseries keeps the peak of each series", () => {
 test("FACET names end at a top-level clause, not at one inside parentheses", () => {
   assert.deepEqual(parseFacetNames("SELECT count(*) FROM Span FACET host WHERE name = 'a'"), ["host"]);
   assert.notDeepEqual(parseFacetNames("SELECT count(*) FROM Transaction FACET cases(WHERE duration > 1 AS 'slow') SINCE 1 hour ago"), ["cases("]);
+});
+
+test("the compact view preserves precision, gaps, order and exceptional fields", () => {
+  const starts = [0, 1, 3].map(i => at(12, i, 0));
+  assert.doesNotMatch(formatNrqlCsv(ts(starts, () => 1)), /3 buckets/);
+  const exact = formatNrqlCsv(ts([0, 1, 2].map(i => at(12, i, 0)), i => [1.23411, 1.23412, 1.23413][i]));
+  assert.match(exact, /12:00,1.23411\n12:01,1.23412\n12:02,1.23413/);
+  const rows = Array.from({ length: 250 }, (_, i) => ({ area: "example area", id: i, status: i === 222 ? "timeout" : "ok" }));
+  const text = formatNrqlCsv(rows);
+  assert.match(text, /^All rows share {"area":"example area"}\nid,status/);
+  assert.match(text, /221,ok\n222,timeout\n223,ok/);
 });

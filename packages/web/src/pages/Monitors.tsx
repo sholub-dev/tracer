@@ -1,10 +1,11 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { SESSION_PREFIX } from "@tracer-sh/shared";
 import { usePersistedState, usePolling } from "../lib/hooks";
 import { Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { trpc } from "../lib/trpc";
+import { useTRPC, useRpc } from "../lib/trpc";
 import { PageSidebarButton } from "../components/layout/Shell";
 import { BuilderSheet } from "../components/monitors/BuilderSheet";
 import { MonitorCard } from "../components/monitors/MonitorCard";
@@ -38,15 +39,16 @@ const SPAN_CLASS: Record<CardWidth, string> = { 50: "min-[1100px]:col-span-2", 7
 const toWidth = (w: number | null | undefined): CardWidth => (w === 75 || w === 100 ? w : 50);
 
 export function Monitors({ builderSessionId, onNavigate: navigate, onOpenBuilder, onCloseBuilder }: MonitorsProps) {
+  const trpc = useTRPC();
   const [editing, setEditing] = useState<Editing | null>(null);
   const [storedSince, setSince] = usePersistedState<string>("tracer:monitorsSince", DEFAULT_RANGE);
   const since = RANGE_PRESETS.some((p) => p.since === storedSince) ? storedSince : DEFAULT_RANGE;
-  const utils = trpc.useUtils();
+  const utils = useRpc();
   // Each visit reloads: the cached list can be from before the app went to the background.
-  const listQuery = trpc.monitors.list.useQuery(undefined, { refetchOnMount: "always" });
+  const listQuery = useQuery(trpc.monitors.list.queryOptions(undefined, { refetchOnMount: "always" }));
   const monitors = listQuery.data ?? [];
 
-  usePolling(() => utils.monitors.list.invalidate(), LIST_POLL_MS, true, false);
+  usePolling(() => utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter()), LIST_POLL_MS, true, false);
 
   const hasMonitors = monitors.length > 0;
 
@@ -54,8 +56,8 @@ export function Monitors({ builderSessionId, onNavigate: navigate, onOpenBuilder
   const [overId, setOverId] = useState<string | null>(null);
   const [resizing, setResizing] = useState<{ id: string; width: CardWidth } | null>(null);
   const gridRef = useRef<HTMLDivElement>(null);
-  const reorder = trpc.monitors.reorder.useMutation({ onError: () => utils.monitors.list.invalidate() });
-  const setCardWidth = trpc.monitors.setCardWidth.useMutation({ onError: () => utils.monitors.list.invalidate() });
+  const reorder = useMutation(trpc.monitors.reorder.mutationOptions({ onError: () => utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter()) }));
+  const setCardWidth = useMutation(trpc.monitors.setCardWidth.mutationOptions({ onError: () => utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter()) }));
 
   // Latest values for the stable card handlers below, so a drag or resize re-renders only affected cards.
   const live = useRef({ monitors, dragId, overId, utils, reorder: reorder.mutate, setCardWidth: setCardWidth.mutate });
@@ -83,7 +85,7 @@ export function Monitors({ builderSessionId, onNavigate: navigate, onOpenBuilder
     const ids = rows.map((m) => m.id).filter((id) => id !== from);
     ids.splice(rows.findIndex((m) => m.id === targetId), 0, from);
     const byId = new Map(rows.map((m) => [m.id, m]));
-    u.monitors.list.setData(undefined, ids.map((id) => byId.get(id)!));
+    u.cache.setQueryData(u.trpc.monitors.list.queryKey(), ids.map((id) => byId.get(id)!));
     live.current.reorder({ ids });
   }, [onDragEnd]);
 
@@ -115,7 +117,7 @@ export function Monitors({ builderSessionId, onNavigate: navigate, onOpenBuilder
       document.body.style.userSelect = "";
       setResizing(null);
       if (current === start) return;
-      live.current.utils.monitors.list.setData(undefined, (rows) => rows?.map((m) => (m.id === id ? { ...m, cardWidth: current } : m)));
+      live.current.utils.cache.setQueryData(live.current.utils.trpc.monitors.list.queryKey(undefined), (rows) => rows?.map((m) => (m.id === id ? { ...m, cardWidth: current } : m)));
       live.current.setCardWidth({ id, width: current });
     };
     window.addEventListener("pointermove", onMove);

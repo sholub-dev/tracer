@@ -1,16 +1,17 @@
+import { useQuery } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
-import { trpc } from "../../lib/trpc";
+import { useTRPC } from "../../lib/trpc";
 import { providerLabel, sortProviders } from "../../lib/providers";
 import { ProviderDot } from "../common/ProviderDot";
-import { useConnectedProviders } from "../chat/SourcesToggle";
 import { openSettings, useProviderPings } from "../../lib/hooks";
 import { Loader2 } from "lucide-react";
 
 function SourcesLine() {
-  const connected = useConnectedProviders();
-  const { data: registered } = trpc.provider.getRegisteredTypes.useQuery();
+  const trpc = useTRPC();
+  const { data: registered } = useQuery(trpc.provider.getRegisteredTypes.queryOptions());
   const pings = useProviderPings();
+  const connected = pings.data?.filter(p => p.ok);
   if (!connected || !registered) {
     const failed = pings.isError;
     return (
@@ -40,13 +41,14 @@ function SourcesLine() {
           ) : (
             <span aria-hidden="true" className="size-2 rounded-full border border-muted-foreground/60" />
           )}
-          {providerLabel(p.type, p.label)} {on.has(p.type) ? "connected" : "not connected"}
+          {providerLabel(p.type, p.label)} {on.has(p.type) ? "connected" : pings.pending.includes(p.type) ? "checking" : "not connected"}
         </li>
       )}
     </ul>
-    {connected.length === 0 && (
+    {connected.length === 0 && !pings.pending.length && (
       <p className="mt-2 text-center text-[13px]/[18px]">
         <a href="/settings" onClick={(e) => { e.preventDefault(); openSettings(); }} className="text-primary underline-offset-4 hover:underline">Connect a source</a>
+        {!!pings.data?.length && <button type="button" className="ml-3 text-primary hover:underline" onClick={() => void pings.refetch()}>Retry</button>}
       </p>
     )}
     </>

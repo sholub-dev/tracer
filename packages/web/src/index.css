@@ -251,6 +251,10 @@
 .animate-row-in { animation: row-in 220ms ease-out; }
 .animate-title-in { animation: title-in 350ms ease-out; }
 
+.recharts-wrapper {
+  user-select: none;
+}
+
 /* Recharts makes charts focusable; clicking one draws the browser focus ring. */
 .recharts-wrapper:focus,
 .recharts-wrapper:focus-visible,
@@ -259,6 +263,8 @@
   outline: none;
 }
 
-.recharts-wrapper {
-  user-select: none;
-}
+[data-capturing] [data-result-table] { max-height: none; overflow: visible; }
+[data-capturing] [data-result-table] thead { position: static; }
+[data-capturing] [data-result-table] .line-clamp-2 { display: block; overflow: visible; }
+
+[data-search-hit] { outline: 2px solid var(--primary); outline-offset: 2px; }

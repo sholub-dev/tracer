@@ -16,8 +16,6 @@ export async function startRuntime(
   registerPlatformProviders?: (providers: ProviderRegistry) => void,
 ) {
   await runSetup(setupDriver);
-  await repairChats(db, setupDriver);
-  void maintainMemories(db);
 
   const { interrupted, settled } = await settleInterruptedRuns(db);
 
@@ -36,6 +34,11 @@ export async function startRuntime(
 
   const scheduler = new MonitorScheduler(context);
   scheduler.start();
+  const idle = setTimeout(() => {
+    void maintainMemories(db);
+    void repairChats(db, setupDriver).catch((err) => console.warn("[db] Background repair failed:", err));
+  }, 5000);
+  idle.unref?.();
 
   return { providers, context, app, scheduler, ready };
 }

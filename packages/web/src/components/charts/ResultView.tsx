@@ -1,8 +1,9 @@
-import { Fragment, lazy, memo, Suspense, useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import { Fragment, useRef, useLayoutEffect, lazy, memo, Suspense, useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import { mislabeledTransactionCount } from "@tracer-sh/shared";
 import { Button } from "@/components/ui/button";
 import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
+import { Deferred, revealEvent } from "../../lib/visibility";
 import { Markdown } from "../../lib/markdown";
 import { hasErrorOutput } from "../../lib/chat-utils";
 import type { Threshold } from "./ChartView";
@@ -20,7 +21,7 @@ type ContainerSize = { width: number; height: number };
 // Reserves the chart's rendered height (plot + legend) so loading causes no layout jump.
 function ChartFallback({ containerSize, plotHeight }: { containerSize?: ContainerSize; plotHeight: number }) {
   if (containerSize) return <div style={{ height: Math.max(containerSize.height - 8, 80) }} />;
-  return <div className="my-2" style={{ height: plotHeight + LEGEND_RESERVE }} />;
+  return <div data-capture-pending className="my-2" style={{ height: plotHeight + LEGEND_RESERVE }} />;
 }
 
 function TimeseriesChart(props: ComponentProps<typeof LazyTimeseriesChart>) {
@@ -39,18 +40,9 @@ function HistogramChart(props: ComponentProps<typeof LazyHistogramChart>) {
   );
 }
 
-export function preloadResultChunks() {
-  const load = () => {
-    void import("./ChartView");
-    void import("../ui/JsonTree");
-  };
-  if ("requestIdleCallback" in window) window.requestIdleCallback(load);
-  else setTimeout(load, 200);
-}
-
 export function JsonTree(props: ComponentProps<typeof LazyJsonTree>) {
   return (
-    <Suspense fallback={<div className="h-5" />}>
+    <Suspense fallback={<div data-capture-pending className="h-5" />}>
       <LazyJsonTree {...props} />
     </Suspense>
   );
@@ -86,10 +78,72 @@ function CappedRows<T>({ items, colSpan, render, totalRows }: { items: readonly 
   // Track which items were expanded, so new data in the same slot re-caps.
   const [expandedFor, setExpandedFor] = useState<readonly T[] | null>(null);
   const showAll = expandedFor === items;
-  const visible = showAll ? items : items.slice(0, ROW_CAP);
+  const count = showAll ? items.length : Math.min(ROW_CAP, items.length);
+  const top = useRef<HTMLTableRowElement>(null);
+  const [range, setRange] = useState({ start: 0, end: 17, above: 0, below: 0 });
+  const [full, setFull] = useState(false);
+  const heights = useMemo(() => new Map<number, number>(), [items]);
+  const windowed = count > 20 && !full;
+  const { start, end, above, below } = range;
+
+  useLayoutEffect(() => {
+    const marker = top.current;
+    const box = marker?.closest<HTMLElement>("[data-result-table]");
+    if (!windowed || !marker || !box) return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const i = (entry.target as HTMLTableRowElement).sectionRowIndex - 1;
+        if (i >= 0) heights.set(start + i, entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
+      }
+      update();
+    });
+    for (let row = marker.nextElementSibling; row && !row.hasAttribute("data-spacer"); row = row.nextElementSibling) observer.observe(row);
+    const update = () => {
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && selection.containsNode(box, true)) {
+        setFull(true);
+        return;
+      }
+      const y = box.scrollTop;
+      const bottom = y + box.clientHeight + 128;
+      let offset = 0, first = 0, last = 0, before = 0, after = 0;
+      for (let i = 0; i < count; i++) {
+        const h = heights.get(i) ?? 31;
+        if (offset + h < y - 128) { first++; before += h; }
+        if (offset < bottom) last++; else after += h;
+        offset += h;
+      }
+      if (first !== start || last !== end || before !== above || after !== below)
+        setRange({ start: first, end: last, above: before, below: after });
+    };
+    const reveal = (event: Event) => {
+      const restore = (event as CustomEvent<(() => void)[]>).detail;
+      if (restore) {
+        const { scrollTop, scrollLeft } = box;
+        restore.push(() => {
+          setFull(false);
+          requestAnimationFrame(() => box.scrollTo(scrollLeft, scrollTop));
+        });
+      }
+      setFull(true);
+    };
+    marker.addEventListener(revealEvent, reveal);
+    box.addEventListener("scroll", update, { passive: true });
+    update();
+    return () => {
+      marker.removeEventListener(revealEvent, reveal);
+      box.removeEventListener("scroll", update);
+      observer.disconnect();
+    };
+  }, [windowed, count, heights, start, end, above, below]);
+
+  const from = windowed ? start : 0;
+  const visible = items.slice(from, windowed ? Math.min(end, count) : count);
   return (
     <>
-      {visible.map(render)}
+      {windowed && <tr aria-hidden ref={top} data-deferred style={{ height: above }}><td colSpan={colSpan} /></tr>}
+      {visible.map((item, i) => render(item, from + i))}
+      {windowed && <tr aria-hidden data-spacer style={{ height: below }}><td colSpan={colSpan} /></tr>}
       {!showAll && items.length > ROW_CAP && (
         <TableRow className="hover:bg-transparent">
           <TableCell colSpan={colSpan} className="py-1">
@@ -113,14 +167,14 @@ function CappedRows<T>({ items, colSpan, render, totalRows }: { items: readonly 
 // shadcn's <Table> wraps its own scroll box, which would break the sticky header; the outer box scrolls instead.
 function ResultTable({ head, children }: { head: ReactNode; children: ReactNode }) {
   return (
-    <div className="my-2 max-h-[440px] overflow-auto rounded-md border border-border bg-card">
+    <section data-result-table aria-label="Query results" tabIndex={0} className="my-2 max-h-[440px] overflow-auto rounded-md border border-border bg-card">
       <table className="w-full caption-bottom text-[13px] leading-[18px]">
         <TableHeader className="sticky top-0 z-10 bg-card shadow-[inset_0_-1px_0_var(--border)] [&_tr]:border-b-0">
           <TableRow className="hover:bg-transparent">{head}</TableRow>
         </TableHeader>
         <TableBody>{children}</TableBody>
       </table>
-    </div>
+    </section>
   );
 }
 
@@ -152,7 +206,7 @@ function DataTable({ columns, rows, totalRows }: { columns: Column[]; rows: Reco
         colSpan={columns.length}
         totalRows={totalRows}
         render={(row, i) => (
-          <TableRow key={i} className="hover:bg-muted/40">
+          <TableRow key={i} data-result-row={i} className="hover:bg-muted/40">
             {columns.map((col, c) => (
               <Td key={col.key} numeric={numeric[c]}>
                 <CellValue value={col.get(row)} colKey={col.key} />
@@ -173,7 +227,7 @@ function ValueList({ label, items, totalRows }: { label: string; items: readonly
         colSpan={1}
         totalRows={totalRows}
         render={(item, i) => (
-          <TableRow key={i} className="hover:bg-muted/40">
+          <TableRow key={i} data-result-row={i} className="hover:bg-muted/40">
             <Td><CellText value={formatValue(item)} /></Td>
           </TableRow>
         )}
@@ -182,17 +236,26 @@ function ValueList({ label, items, totalRows }: { label: string; items: readonly
   );
 }
 
-export default memo(function ResultView({ data, containerSize, threshold, totalRows, provider, query }: { query?: string; data: unknown; containerSize?: ContainerSize; threshold?: Threshold; totalRows?: number; provider?: string }) {
+type ResultProps = { query?: string; data: unknown; containerSize?: ContainerSize; threshold?: Threshold; totalRows?: number; provider?: string };
+
+export default memo(function ResultView(props: ResultProps) {
+  const rows = props.data;
+  if (props.containerSize || !Array.isArray(rows) || rows.length < 8) return <Result {...props} />;
+  const series = rows[0] && typeof rows[0] === "object" && "beginTimeSeconds" in rows[0];
+  const height = series ? 296 + LEGEND_RESERVE : Math.min(440, 34 + rows.length * 31);
+  return <Deferred height={height}><Result {...props} /></Deferred>;
+});
+
+const prepared = new WeakMap<object, { query?: string; provider?: string; rows: unknown }>();
+function Result({ data, containerSize, threshold, totalRows, provider, query }: ResultProps) {
   // One array per result, so charts keep their memos and an expanded table stays expanded when the view re-renders.
   const normalized = useMemo(() => {
-    const rows = dropFlattenedRowCopies(data, provider);
-    if (provider !== "newrelic" || !Array.isArray(rows) || !rows.every(r => r && typeof r === "object")) return rows;
-    const alias = query && mislabeledTransactionCount(query);
-    // Older tool results may label the denominator as errors. Preserve both
-    // the underlying query and the original field name for inspection.
-    const corrected = alias ? rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) =>
-      [key === alias ? "Transactions (aliased as " + alias + ")" : key, value]))) : rows;
-    return percentileColumns(corrected);
+    if (!Array.isArray(data)) return data;
+    const prior = prepared.get(data);
+    if (prior && prior.provider === provider && prior.query === query) return prior.rows;
+    const rows = normalize(data, provider, query);
+    prepared.set(data, { query, provider, rows });
+    return rows;
   }, [data, provider, query]);
 
   // Markdown summary from LLM summarizer
@@ -289,7 +352,7 @@ export default memo(function ResultView({ data, containerSize, threshold, totalR
           items={[...grouped.values()]}
           colSpan={1 + valueKeys.length * (periods.length + (paired ? 1 : 0))}
           render={(group, i) => (
-            <TableRow key={i} className="hover:bg-muted/40">
+            <TableRow key={i} data-result-row={i} className="hover:bg-muted/40">
               <TableCell className="sticky left-0 max-w-[300px] bg-card px-3 py-1.5 whitespace-normal text-foreground">
                 <span className="block min-w-[min(40vw,14rem)] [overflow-wrap:anywhere]">{formatValue(group.label, facetLabel)}</span>
               </TableCell>
@@ -317,4 +380,14 @@ export default memo(function ResultView({ data, containerSize, threshold, totalR
   if (isScalar) return <KeyFigures columns={metricKeys} row={rows[0]} />;
 
   return <DataTable columns={columns} rows={rows} totalRows={totalRows} />;
-});
+}
+function normalize(data: unknown[], provider?: string, query?: string) {
+    const rows = dropFlattenedRowCopies(data, provider);
+    if (provider !== "newrelic" || !Array.isArray(rows) || !rows.every(r => r && typeof r === "object")) return rows;
+    const alias = query && mislabeledTransactionCount(query);
+    // Older tool results may label the denominator as errors. Preserve both
+    // the underlying query and the original field name for inspection.
+    const corrected = alias ? rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) =>
+      [key === alias ? "Transactions (aliased as " + alias + ")" : key, value]))) : rows;
+    return percentileColumns(corrected);
+}

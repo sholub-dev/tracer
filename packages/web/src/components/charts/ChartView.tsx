@@ -1,5 +1,5 @@
 import { useId, useMemo, useState, type ComponentProps } from "react";
-import { Area, Bar, BarChart, CartesianGrid, Cell, ComposedChart, ReferenceArea, ReferenceDot, ReferenceLine, XAxis, YAxis } from "recharts";
+import { useXAxisScale, useYAxisScale, Area, Bar, BarChart, CartesianGrid, Cell, ComposedChart, ReferenceArea, ReferenceDot, ReferenceLine, XAxis, YAxis } from "recharts";
 import { ChartContainer, ChartLegend, ChartTooltip, ChartTooltipContent, type ChartConfig } from "@/components/ui/chart";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -242,6 +242,35 @@ function ChartFrame({ config, containerSize, plotHeight, legendExtra = 0, label,
   );
 }
 
+// Use the chart's own scales and tooltip index. One path per color avoids a React subtree for each bucket.
+function CountBars({ data, run }: { data: Record<string, number | null>[]; run: ReturnType<typeof findSpike> }) {
+  const x = useXAxisScale();
+  const y = useYAxisScale();
+  const paths = useMemo(() => {
+    const zero = y?.(0);
+    if (!x || !y || zero == null) return;
+    const xs = data.map(row => x(row.x));
+    let width = 5;
+    for (let i = 1; i < xs.length; i++) width = Math.min(width, Math.abs(xs[i]! - xs[i-1]!) * 0.8);
+    const paths = ["", ""];
+    data.forEach((row, i) => {
+      if (row.s0 == null || !row.s0 || xs[i] == null) return;
+      const top = y(row.s0);
+      if (top == null) return;
+      const left = xs[i]! - width / 2;
+      const r = Math.min(width / 2, 2, Math.abs(zero - top));
+      const hot = run && i >= run.from && i <= run.to;
+      paths[hot ? 1 : 0] += `M${left},${zero}V${top+r}q0,-${r} ${r},-${r}h${width-2*r}q${r},0 ${r},${r}V${zero}Z`;
+    });
+    return paths;
+  }, [x, y, data, run]);
+  if (!paths) return null;
+  return <g pointerEvents="none" data-count-bars="">
+    <path d={paths[0]} fill={run ? "var(--muted-foreground)" : "var(--color-s0)"} fillOpacity={run ? 0.35 : 0.7} />
+    {run && <path d={paths[1]} fill="var(--destructive)" />}
+  </g>;
+}
+
 function TimeseriesPlot({ series, containerSize, plotHeight, threshold, dualAxis, sharePrefix }: {
   series: Series[];
   /** Metric keys may share a dotted prefix; facet values such as IPs must not. */
@@ -301,7 +330,7 @@ function TimeseriesPlot({ series, containerSize, plotHeight, threshold, dualAxis
   const single = series.length === 1 ? series[0] : undefined;
   const legendRows = !single && isListLegend(series.length) ? listLegendRows(series.length, !!prefix, legendExpanded) : 1;
   const asBars = !!single && single.name === "count" && counts[0] && !threshold;
-  const run = single ? findSpike(data.map((row) => row.s0)) : null;
+  const run = useMemo(() => single ? findSpike(data.map((row) => row.s0)) : null, [single, data]);
   const spike = run ? (data[run.peak] as { x: number; s0: number }) : undefined;
   const fillOpacity = single ? 0.15 : 0.06;
 
@@ -372,7 +401,12 @@ function TimeseriesPlot({ series, containerSize, plotHeight, threshold, dualAxis
           }
         />
         {!single && <ChartLegend content={<SeriesLegend series={series} labels={labels} prefix={prefix} isVisible={isVisible} onToggle={toggle} onRight={onRight} expanded={legendExpanded} onExpand={setLegendExpanded} />} />}
-        {series.map((s, i) => asBars ? (
+        {asBars && data.length >= 48 ? (
+          <>
+            <Area dataKey="s0" name="s0" stroke="none" fill="none" dot={false} activeDot={false} isAnimationActive={false} />
+            <CountBars data={data} run={run} />
+          </>
+        ) : series.map((s, i) => asBars ? (
           <Bar
             key={keys[i]}
             dataKey={keys[i]}

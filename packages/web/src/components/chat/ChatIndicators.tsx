@@ -20,9 +20,9 @@ function Elapsed() {
 }
 
 /** Pinned above the composer, even when the activity list has scrolled offscreen. */
-export function ActivityLine({ message, reconnecting }: { message?: UIMessage; reconnecting?: boolean }) {
+export function ActivityLine({ message, reconnecting, phase }: { phase?: string; message?: UIMessage; reconnecting?: boolean }) {
   const parts = message?.role === "assistant" ? message.parts : [];
-  const label = reconnecting ? "Reconnecting to Tracer" : activityStatus(parts, true).label;
+  const label = reconnecting ? "Reconnecting to Tracer" : phase || activityStatus(parts, true).label;
   return (
     <div className="mb-2 flex items-center gap-2 rounded-lg border border-primary/15 bg-primary-tint px-3 py-2 text-[13px]/5 font-medium text-primary">
       <Loader2 aria-hidden className="size-4 shrink-0 animate-spin" />

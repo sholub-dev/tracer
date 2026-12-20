@@ -18,9 +18,10 @@ export async function collectChatTools(
   sessionId: string | undefined,
   mode: ChatMode,
   activeProvider?: string,
+  turn?: { firstQuestion: string; timeZone: string },
 ): Promise<ChatToolsResult> {
-  const { tools, promptFragments, systemPrompt, maxSteps, afterComplete, connectedProviders, providerTypes } =
-    await collectBaseTools(registry, db, sessionId, mode, activeProvider);
+  const { tools, takeReady, toolProviders, promptFragments, systemPrompt, maxSteps, afterComplete, connectedProviders, providerTypes } =
+    await collectBaseTools(registry, db, sessionId, mode, activeProvider, turn);
 
   // Debug chat returns undefined tools when no providers are connected,
   // so server.ts can show a "no providers configured" fallback prompt.
@@ -28,7 +29,7 @@ export async function collectChatTools(
     return { tools: undefined, promptFragments: [] };
   }
 
-  return { tools, promptFragments, systemPrompt, maxSteps, afterComplete, providerTypes };
+  return { tools, takeReady, toolProviders, promptFragments, systemPrompt, maxSteps, afterComplete, providerTypes };
 }
 
 /** Keep local timers separate from provider permissions. Automated chat rechecks cannot re-arm themselves. */

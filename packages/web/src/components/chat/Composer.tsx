@@ -176,8 +176,10 @@ export function Composer({
             </IconButton>
           </>
         )}
+        {/* Stop can synchronously end the stream. Its click must not turn into a submit on the same DOM button. */}
         {streaming ? (
           <IconButton
+            key="stop"
             label={escStops ? "Stop (Esc)" : "Stop"}
             variant="secondary"
             className="rounded-full bg-foreground text-background hover:bg-foreground/85 hover:text-background"
@@ -186,7 +188,7 @@ export function Composer({
             <Square className="size-3 fill-current" />
           </IconButton>
         ) : (
-          <IconButton label="Send (Enter)" variant="default" type="submit" className="rounded-full" disabled={!canSend || disabled}>
+          <IconButton key="send" label="Send (Enter)" variant="default" type="submit" className="rounded-full" disabled={!canSend || disabled}>
             <ArrowUp />
           </IconButton>
         )}

@@ -4,7 +4,6 @@ import { KeepAwake } from "@capacitor-community/keep-awake";
 import { CapacitorSQLite, SQLiteConnection } from "@capacitor-community/sqlite";
 import { unstable_localLink, type TRPCLink } from "@trpc/client";
 import superjson from "superjson";
-import { startMobileServer } from "@tracer-sh/server/mobile";
 import type { AppRouter } from "@tracer-sh/server/router";
 import { setCopyLink } from "./copy-link";
 import { RESUME_EVENT } from "./resume";
@@ -130,7 +129,7 @@ function listenForCopyLinks() {
 
 /** Opens the encrypted database, starts the server in this JS context, and returns the tRPC links that call it. */
 export async function startIosRuntime(): Promise<TRPCLink<AppRouter>[]> {
-  const connection = await openDatabase();
+  const [connection, { startMobileServer }] = await Promise.all([openDatabase(), import("@tracer-sh/server/mobile")]);
   // The global fetch goes through the native HTTP plugin, which buffers whole responses; the WebView fetch streams.
   const webFetch = (window as { CapacitorWebFetch?: typeof fetch }).CapacitorWebFetch;
   const server = await startMobileServer({ connection, llmFetch: failWhenIdle(webFetch ? webFetch.bind(window) : fetch) });

@@ -8,6 +8,7 @@ import { toChartRows } from "../../providers/posthog/posthog-formatter.js";
 import { isPosthogHost, isPosthogProjectId } from "../../providers/posthog/posthog.client.js";
 import { isValidVertexConfig } from "../../llm/resolve.js";
 import { maskSecret } from "../../lib/mask-secret.js";
+import { providerRead } from "../../tools/tool-gate.js";
 import { timeoutSignal } from "../../lib/timeout-signal.js";
 
 // Loaded on demand: it reads gcloud credentials from disk, which only the desktop server can do.
@@ -33,12 +34,12 @@ export const providerRouter = router({
     return ctx.providers.getStatus();
   }),
 
-  ping: publicProcedure.query(async ({ ctx }) => {
-    await ctx.providers.whenLoaded();
-    const providers = ctx.providers.getAllProviders();
+  ping: publicProcedure.input(z.object({ type: z.string().optional(), fresh: z.boolean().optional() }).optional()).query(async ({ ctx, input }) => {
+    await ctx.providers.registered;
+    const providers = ctx.providers.getAllProviders().filter(p => !input?.type || p.type === input.type);
     const results = await Promise.allSettled(
       providers.map(async (p) => {
-        const result = await p.ping();
+        const result = await ctx.providers.ping(p, input?.fresh);
         return { type: p.type, ...result };
       }),
     );
@@ -112,12 +113,12 @@ export const providerRouter = router({
       await writeProviderConfig(ctx.db, input.type, config);
 
       // The swap has no await in it: register disposes the provider it replaces, so concurrent saves leak none.
-      const provider = ctx.providers.createFromFactory(input.type, config);
+      const provider = await ctx.providers.createFromFactory(input.type, config);
       ctx.providers.register(provider);
 
       let initError: string | undefined;
       try {
-        await provider.initialize();
+        await ctx.providers.initialize(provider);
       } catch (err) {
         initError = err instanceof Error ? err.message : String(err);
         console.warn(`[provider] "${input.type}" failed to initialize:`, err);
@@ -138,7 +139,8 @@ export const providerRouter = router({
 
   executeQuery: publicProcedure
     .input(z.object({ provider: z.string(), query: z.string() }))
-    .mutation(async ({ ctx, input }) => {
+    .mutation(async ({ ctx, input, signal }) => {
+      await ctx.providers.whenLoaded(input.provider);
       const p = ctx.providers.getProvider(input.provider);
       if (!p) {
         throw new TRPCError({
@@ -146,7 +148,7 @@ export const providerRouter = router({
           message: `Provider "${input.provider}" not found`,
         });
       }
-      const result = await p.executeRawQuery(input.query);
+      const result = await providerRead(p, signal, () => p.executeRawQuery(input.query, signal));
       // Same reshaping as chat, so time-bucketed HogQL charts instead of rendering as a table.
       return p.type === "posthog" && Array.isArray(result) ? toChartRows(result) : result;
     }),

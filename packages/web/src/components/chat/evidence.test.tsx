@@ -6,7 +6,7 @@ import { latestCard, matchSources, type CardData } from "../../lib/finding-card"
 import { formatValue, percentileColumns } from "../../lib/result-utils";
 import { ActivityGroup } from "./ActivityGroup";
 import { FindingCard } from "./FindingCard";
-import { displayQueryData, ProviderStep } from "./ToolParts";
+import { displayQueryData, ProviderStep, ResultCard } from "./ToolParts";
 
 const data = [
   { comparison: "previous", failures: 12, requests: 2200 },
@@ -23,7 +23,7 @@ test("live and saved replies show results with the query collapsed", () => {
         <ProviderStep part={step} isAnimating={running} />
       </ActivityGroup></TooltipProvider>);
     assert.equal(html.match(/aria-expanded="true"/g)?.length, 2);
-    assert.match(html, /<button[^>]*aria-expanded="false"[^>]*>.*?View query/);
+    assert.match(html, /<button[^>]*aria-expanded="false"[^>]*>New Relic<svg/);
     assert.doesNotMatch(html, /SELECT count/);
     assert.match(html, /<table/);
   }
@@ -40,9 +40,18 @@ test("pending queries and older raw results also hide the input by default", () 
     const html = renderToStaticMarkup(
       <TooltipProvider><ProviderStep part={part} isAnimating={pending} /></TooltipProvider>,
     );
-    assert.match(html, /View query/);
+    assert.match(html, /aria-label="New Relic query"/);
     assert.doesNotMatch(html, /SELECT count/);
     assert.equal(html.includes("<table"), !pending);
+  }
+});
+
+test("the provider opens the query beside the title on cited results", () => {
+  for (const inline of [true, false]) {
+    const html = renderToStaticMarkup(<ResultCard part={{ ...step, type: "tool-execute_hogql" }} inline={inline} />);
+    assert.match(html, /Requests<\/p>.*aria-expanded="false"[^>]*>PostHog<svg/);
+    assert.doesNotMatch(html, /View query|Hide query|SELECT count/);
+    assert.match(html, /<table/);
   }
 });
 

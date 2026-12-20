@@ -4,8 +4,6 @@ import { TRPC_MAX_BATCH_SIZE } from "@tracer-sh/shared";
 export const WEB_CONFIG = {
   /** Also the global react-query staleTime default (main.tsx). */
   sessionStaleTimeMs: 30_000,
-  /** Coalesces bursts of live session change events into one refetch. */
-  sessionEventCoalesceMs: 500,
   subscriptionRetryMaxMs: 10_000,
   trpcBatchMaxItems: TRPC_MAX_BATCH_SIZE,
   sourcesStaleMs: 60_000,

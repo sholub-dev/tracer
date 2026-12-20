@@ -3,7 +3,7 @@ import type { ProviderOptions } from "./resolve.js";
 
 const EPHEMERAL = { type: "ephemeral" } as const;
 
-type SentTime = { sentTime?: string };
+type SentTime = { sentTime?: string; referenceTime?: number };
 
 /** Records when the newest user message was sent, once, so every later turn replays the same text. */
 export function stampSentTime(messages: UIMessage[], text: string): UIMessage[] {
@@ -13,10 +13,14 @@ export function stampSentTime(messages: UIMessage[], text: string): UIMessage[] 
 }
 
 /** Model input only: each stamped user message carries its own send time, keeping history byte-stable for prompt caches. */
-export function withSentTimes(messages: UIMessage[]): UIMessage[] {
+export function withSentTimes(messages: UIMessage[], includeClock = false): UIMessage[] {
   return messages.map((m) => {
-    const sentTime = m.role === "user" ? (m.metadata as SentTime | undefined)?.sentTime : undefined;
-    return sentTime ? { ...m, parts: [...m.parts, { type: "text" as const, text: sentTime }] } : m;
+    if (m.role !== "user") return m;
+    const { sentTime, referenceTime } = (m.metadata ?? {}) as SentTime;
+    const stamps = sentTime ? [sentTime] : [];
+    if (includeClock && typeof referenceTime === "number" && Number.isFinite(new Date(referenceTime).valueOf()))
+      stamps.push(`[Fixed as-of time for this investigation: ${new Date(referenceTime).toISOString()}]`);
+    return stamps.length ? { ...m, parts: [...m.parts, ...stamps.map(text => ({ type: "text" as const, text }))] } : m;
   });
 }
 

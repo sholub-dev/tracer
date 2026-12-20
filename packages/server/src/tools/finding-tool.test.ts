@@ -166,3 +166,12 @@ test("asking for fixes cannot authorize advice", async () => {
     assert.equal(output.recorded, false);
   }
 });
+
+test("duplicate successful titles need one matching ID and persist the exact reviewed citation", async () => {
+  const messages = [...turn(), ...query("c", "Pool usage", "used,max\n1,2")];
+  const report = reportFindingTool({ review: async () => null }) as any;
+  const submit = (sourceCalls?: string[]) => report.execute({ ...valid, sourceCalls }, { messages, toolCallId: "f" });
+  assert.match((await submit()).problems, /sourceCalls/);
+  assert.equal((await submit(["a", "c"])).recorded, false);
+  assert.deepEqual((await submit(["a"])).proof, [{ call: "a" }, { call: "b" }]);
+});

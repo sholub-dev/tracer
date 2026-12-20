@@ -53,5 +53,5 @@ test("alert reads keep distinct thresholds and reject incomplete searches", asyn
   search(null);
   assert.deepEqual((await client().alertConditions("Orders"))[0].terms, terms);
   search("more");
-  await assert.rejects(client().alertConditions("Orders"), /Incomplete condition/);
+  await assert.rejects(client().alertConditions("Orders"), /Incomplete condition.*does not support paging/);
 });

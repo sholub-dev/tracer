@@ -15,6 +15,10 @@ const STOPWORDS = new Set(["the", "and", "for", "are", "but", "not", "you", "wit
 // One set per session keeps the system prompt byte-identical, so the prompt cache holds.
 const sessionSets = new Map<string, Map<string, MemoryInjection>>();
 
+export function clearSessionMemories() {
+  sessionSets.clear();
+}
+
 /** Sanitized notes in creation order, with later copies of the same note dropped. */
 function prepareNotes(rows: NoteRow[]): Note[] {
   const seen = new Set<string>();
@@ -41,7 +45,10 @@ function tokens(text: string): Set<string> {
 
 /** All notes when they fit the budget; otherwise the ones that share words with the message, then the newest. */
 export function pickNotes(rows: NoteRow[], message = ""): MemoryInjection {
-  const notes = prepareNotes(rows);
+  return chooseNotes(prepareNotes(rows), message);
+}
+
+function chooseNotes(notes: Note[], message: string): MemoryInjection {
   if (fitsBudget(notes)) return { notes: notes.map(({ id, toolName, note }) => ({ id, toolName, note })), omitted: 0 };
   const wanted = tokens(message);
   const scored = notes.map((n) => ({ n, score: [...tokens(n.note)].filter((t) => wanted.has(t)).length }));
@@ -73,12 +80,17 @@ async function firstUserText(db: Db, sessionId: string): Promise<string> {
 }
 
 /** The notes of one data source for a session: chosen on the session's first run, the same afterwards. */
-export async function memorySetFor(db: Db, sessionId: string | undefined, toolName: string, rows: NoteRow[]): Promise<MemoryInjection> {
+export async function memorySetFor(db: Db, sessionId: string | undefined, toolName: string, rows: NoteRow[], firstQuestion?: string, touches?: Set<number>): Promise<MemoryInjection> {
   const cached = sessionId ? sessionSets.get(sessionId)?.get(toolName) : undefined;
-  if (cached) return cached;
-  const message = !fitsBudget(prepareNotes(rows)) && sessionId ? await firstUserText(db, sessionId) : "";
-  const set = pickNotes(rows, message);
-  if (set.notes.length > 0) {
+  if (cached) {
+    const byId = new Map(rows.map(r => [r.id, r]));
+    if (cached.notes.every(n => byId.get(n.id)?.note === n.note && byId.get(n.id)?.toolName === n.toolName)) return cached;
+  }
+  const prepared = prepareNotes(rows);
+  const message = !fitsBudget(prepared) && sessionId ? firstQuestion ?? await firstUserText(db, sessionId) : "";
+  const set = chooseNotes(prepared, message);
+  if (touches) for (const n of set.notes) touches.add(n.id);
+  else if (set.notes.length > 0) {
     try {
       await db.update(toolMemories).set({ lastUsedAt: unixNow() }).where(inArray(toolMemories.id, set.notes.map((n) => n.id))).run();
     } catch { /* best-effort */ }

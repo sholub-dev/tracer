@@ -92,3 +92,13 @@ test("a stub names the query that produced the cut result", () => {
   const text = JSON.stringify(out[2]);
   assert.match(text, /query: SELECT count\(\*\) FROM Error SINCE 7 days ago/);
 });
+
+test("large tool bodies compact before the step watermark and remain reversible", () => {
+  const msgs = [user("question")];
+  for (let i = 0; i < 19; i++) msgs.push(call(String(i)), result(String(i), "x".repeat(9700)));
+  const originals = new Map<string, string>();
+  const out = maskContext(msgs, 0, originals);
+  assert.ok(originals.size > 0);
+  assert.ok(!stubbed(out.at(-1)!));
+  assert.deepEqual(restoreContext(out, originals), msgs);
+});

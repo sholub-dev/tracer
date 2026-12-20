@@ -52,6 +52,7 @@ export interface AfterCompleteParams {
 
 /** What a provider receives when chat asks for its tools. */
 export interface ChatToolOptions {
+  timeZone?: string;
   memoryContext?: ChatToolMemoryContext;
   db?: unknown;
   mode?: ChatMode;
@@ -79,7 +80,7 @@ export interface IProvider {
   ping(): Promise<PingResult>;
   dispose(): Promise<void>;
 
-  executeRawQuery(query: string): Promise<unknown>;
+  executeRawQuery(query: string, signal?: AbortSignal): Promise<unknown>;
 
   /** Return chat tools and prompt fragments for this provider */
   getChatTools?(options: ChatToolOptions): ProviderToolKit;

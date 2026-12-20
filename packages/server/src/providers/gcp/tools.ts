@@ -8,6 +8,7 @@ import { diagnosticRead } from "../../tools/diagnostic-reads.js";
 import { jsonSchema, tool } from "ai";
 import type { ChatToolMemoryContext } from "@tracer-sh/shared";
 import type { ProviderQuery } from "../../agents/chat/query-records.js";
+import { withOriginal } from "../../lib/observations.js";
 import { capQuery } from "../../lib/messages-codec.js";
 import { toolModelOutput, buildDirectTools, type DirectTools } from "../../tools/provider-tool-helpers.js";
 import { abortAfter } from "../../lib/fetch-retry.js";
@@ -73,12 +74,12 @@ export function createGcpDirectTools(
     const ownsTitle = "title" in ((mcpTool as any).inputSchema?.jsonSchema?.properties ?? {});
 
     queryTools[name] = diagnosticRead(tool({
-      description: (mcpTool as any).description ?? name,
+      description: ((mcpTool as any).description ?? name) + " Provider defaults apply. Use the advertised page size and continuation fields where supported. A page may be incomplete.",
       inputSchema: withTitleField((mcpTool as any).inputSchema),
       execute: async (rawInput: any, options?: { abortSignal?: AbortSignal }) => {
         const { title: _title, ...rest } = rawInput && typeof rawInput === "object" ? rawInput : ({} as Record<string, unknown>);
         const input = ownsTitle || !rawInput || typeof rawInput !== "object" ? rawInput : rest;
-        const queryStr = typeof input === "string" ? input : JSON.stringify(input).slice(0, 500);
+        const queryStr = typeof input === "string" ? input : JSON.stringify(input);
 
         const label = `${name}: ${queryStr}`;
         const fail = (message: string) => {
@@ -105,7 +106,7 @@ export function createGcpDirectTools(
           }
 
           collectedQueries.push({ query: label, results: content.value });
-          return { parts: [capQuery({ type: "query" as const, query: label, results: content.value, observedAt: Date.now() })], analysis: formatGcpResult(name, content.value) };
+          return withOriginal({ parts: [capQuery({ type: "query" as const, query: label, results: content.value, observedAt: Date.now() })], analysis: formatGcpResult(name, content.value) }, content.value);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           // A call that hit the limit may be stuck in a hung subprocess. Closing the client also kills the other running calls, so then only the next ping or run respawns it.

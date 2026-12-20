@@ -12,7 +12,7 @@ const apiKeyType = z.enum(["anthropic", "google"]);
 
 const agentConfigInput = z.object({
   timezone: z.string().refine(isValidTimezone, "Invalid time zone").optional(),
-  directModeMaxSteps: z.number().int().min(1).max(500).optional(),
+  directModeMaxSteps: z.number().int().nonnegative().optional(),
   thinkingBudgetGoogle: z.number().int().min(0).max(100_000).optional(),
   thinkingBudgetAnthropic: z.number().int().max(100_000)
     .refine((n) => n === 0 || n >= ANTHROPIC_MIN_THINKING_BUDGET, `Use 0 or at least ${ANTHROPIC_MIN_THINKING_BUDGET}`)

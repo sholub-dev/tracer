@@ -1,3 +1,4 @@
+import { recordOnce } from "../lib/receipts.js";
 import { and, eq, inArray, isNotNull, isNull, lt, or } from "drizzle-orm";
 import { z } from "zod";
 import { tool, type Tool, type UIMessage } from "ai";
@@ -162,12 +163,19 @@ export function reportIssueStatusTool(db: Db, allowedIds: string[], sessionId: s
       const allowed = new Set(allowedIds);
       const rejected = issues.filter((i) => !allowed.has(i.issueId)).map((i) => i.issueId);
       if (rejected.length > 0) return { error: `Not issues of this firing: ${rejected.join(", ")}. Use only the listed issue ids.` };
-      const now = unixNow();
-      for (const i of issues) {
-        await db.update(alertIssues).set({ severity, verdict: i.status, reason: clip(i.reason.trim().replace(/[.\s]+$/, ""), REASON_MAX_CHARS), updatedAt: now })
-          .where(and(eq(alertIssues.issueId, i.issueId), eq(alertIssues.sessionId, sessionId))).run();
-      }
-      return { recorded: issues.length, next: "Tracer reports these statuses after the run." };
+      const moved = new Error("Issue no longer belongs to this firing.");
+      return recordOnce(db, sessionId, options, { severity, issues }, async tx => {
+        const now = unixNow();
+        for (const i of issues) {
+          const saved = await tx.update(alertIssues).set({ severity, verdict: i.status, reason: clip(i.reason.trim().replace(/[.\s]+$/, ""), REASON_MAX_CHARS), updatedAt: now })
+            .where(and(eq(alertIssues.issueId, i.issueId), eq(alertIssues.sessionId, sessionId))).returning({ id: alertIssues.issueId }).get();
+          if (!saved) throw moved;
+        }
+        return { recorded: issues.length, next: "Tracer reports these statuses after the run." };
+      }).catch(err => {
+        if (err === moved) return { error: moved.message };
+        throw err;
+      });
     },
   });
 }

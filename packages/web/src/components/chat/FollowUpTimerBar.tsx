@@ -1,8 +1,9 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Timer } from "lucide-react";
 import { unixNow } from "@tracer-sh/shared";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { formatTime } from "../../lib/format";
 
 const countdown = (secs: number) => {
@@ -21,11 +22,12 @@ export function ShrinkingBar({ fireAt, setAt }: { fireAt: number; setAt: number 
 
 /** The session's pending follow-up timer, live. */
 export function FollowUpTimerBar({ sessionId }: { sessionId: string }) {
-  const utils = trpc.useUtils();
-  const cancel = trpc.sessions.cancelChecks.useMutation({ onSuccess: () => utils.sessions.timer.invalidate({ id: sessionId }) });
-  const { data: timer } = trpc.sessions.timer.useQuery({ id: sessionId });
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const cancel = useMutation(trpc.sessions.cancelChecks.mutationOptions({ onSuccess: () => utils.cache.invalidateQueries(utils.trpc.sessions.timer.queryFilter({ id: sessionId })) }));
+  const { data: timer } = useQuery(trpc.sessions.timer.queryOptions({ id: sessionId }));
   const [now, setNow] = useState(unixNow);
-  const left = timer ? Math.max(0, timer.fireAt - Math.max(now, timer.setAt)) : 0;
+  const left = timer?.fireAt ? Math.max(0, timer.fireAt - Math.max(now, timer.setAt)) : 0;
   const ticking = !!timer && left > 0;
   useEffect(() => {
     if (!ticking) return;
@@ -33,7 +35,23 @@ export function FollowUpTimerBar({ sessionId }: { sessionId: string }) {
     return () => clearInterval(id);
   }, [ticking]);
   if (!timer) return null;
-  return (
+  const skipped = timer.checks?.reduce((n, c) => n + c.missed, 0) ?? 0;
+  const when = (t: number) => new Date(t * 1000).toLocaleString();
+  const log = timer.checks?.length ? (
+    <details className="mb-2 text-xs text-muted-foreground">
+      <summary className="cursor-pointer">Follow-up history{skipped ? ` · ${skipped} missed` : ""}</summary>
+      <ul className="mt-1 max-h-32 space-y-1 overflow-auto">
+        {timer.checks.map(({ scheduled, started, missed, interval }) => (
+          <li key={scheduled}>
+            {missed > 0 && <span>{missed} missed from {when(scheduled - (missed - Number(started == null)) * (interval ?? 0))}{interval ? ` every ${interval / 60} min` : ""}. </span>}
+            {started != null && <>Due {when(scheduled)} · Started {when(started)}</>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  ) : null;
+  if (!timer.fireAt) return log;
+  return (<>{log}
     <div role="timer" aria-label={`Follow-up at ${formatTime(timer.fireAt)}: ${timer.note}`} className="flex items-center gap-3 pb-2.5 text-[13px]/[18px] text-ink-2">
       <Timer className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
       <Tooltip>
@@ -56,5 +74,6 @@ export function FollowUpTimerBar({ sessionId }: { sessionId: string }) {
         <ShrinkingBar key={timer.fireAt} fireAt={timer.fireAt} setAt={timer.setAt} />
       </span>
     </div>
+    </>
   );
 }

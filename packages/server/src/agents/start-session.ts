@@ -69,10 +69,6 @@ async function start(
   };
   const { messages, summary, summaryUpTo } = await loadSessionMessages(context.db, sessionId, userMessage);
 
-  if (!title && messages.length === 1) {
-    generateSessionTitle(context.db, sessionId, message);
-  }
-
   const result = await runChatAgent({
     sessionId,
     referenceTime,
@@ -83,5 +79,6 @@ async function start(
     ...await buildRunOptions(context, { sessionId, kind, scope: provider, extras: tools, onComplete }),
   });
 
+  if (!("error" in result) && !title && messages.length === 1) void generateSessionTitle(context.db, sessionId, message);
   return "error" in result ? { error: result.error ?? "Unknown error" } : { ok: true };
 }

@@ -1,9 +1,10 @@
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Activity } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { diffBanners, remainingSeconds, type PendingFiring } from "../../lib/firing-confirm";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { TOASTER_ID } from "./AlertBanner";
 
 const toastId = (id: string) => `firing-${id}`;
@@ -44,11 +45,13 @@ function FiringBanner({ firing, receivedAt, onDecide }: FiringBannerProps) {
 
 /** Asks, in every open window, whether a monitor that just fired should start its investigation. The server decides when the countdown ends. */
 export function FiringConfirms() {
-  const utils = trpc.useUtils();
+  const trpc = useTRPC();
+  const utils = useRpc();
   const shown = useRef(new Set<string>());
 
-  trpc.monitors.pendingFirings.useSubscription(undefined, {
-    onData: (list) => {
+  const { data: list } = useQuery(trpc.monitors.pending.queryOptions());
+  useEffect(() => {
+    if (!list) return;
       const receivedAt = Date.now();
       const { show, gone } = diffBanners(shown.current, list);
       for (const id of gone) {
@@ -73,7 +76,6 @@ export function FiringConfirms() {
           { id: toastId(firing.id), toasterId: TOASTER_ID, duration: Infinity, onDismiss: () => shown.current.delete(firing.id) },
         );
       }
-    },
-  });
+  }, [list, utils]);
   return null;
 }

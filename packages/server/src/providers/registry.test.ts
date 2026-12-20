@@ -118,3 +118,24 @@ test("register disposes the provider it replaces", () => {
   registry.register(registry.getProvider("gcp")!);
   assert.equal(disposed, 1);
 });
+
+test("a ready selected source is independent of another probe, including on a manual retry", async () => {
+  const registry = new ProviderRegistry();
+  const slow = slowProvider("posthog");
+  const fast = slowProvider("newrelic");
+  let calls = 0;
+  fast.provider.ping = async () => { calls++; return { ok: true }; };
+  for (const { provider } of [slow, fast]) registry.registerFactory(provider.type, () => provider, { label: provider.type, configFields: [] });
+  const startup = registry.initializeFromDb(fakeDb(["posthog", "newrelic"]));
+  await registry.registered;
+  fast.connect();
+  try {
+    const ready = Promise.all([registry.whenLoaded("newrelic"), registry.whenLoaded(undefined, true)]);
+    assert.equal(await Promise.race([ready.then(() => true), new Promise(r => setTimeout(() => r(false), 200))]), true);
+    await Promise.all([registry.ping(fast.provider), registry.ping(fast.provider, true)]);
+    await registry.ping(fast.provider);
+    assert.equal(calls, 1);
+    await registry.ping(fast.provider, true);
+    assert.equal(calls, 2);
+  } finally { slow.connect(); await startup; }
+});

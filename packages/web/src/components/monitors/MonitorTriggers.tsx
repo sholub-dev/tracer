@@ -1,16 +1,17 @@
+import { useQuery } from "@tanstack/react-query";
 import { memo, useEffect, useMemo, useRef } from "react";
 import { ChevronRight, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { cn } from "@/lib/utils";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc, type RouterOutputs } from "../../lib/trpc";
 import { sinceToSeconds } from "../../lib/monitor-utils";
 import { formatTime } from "../../lib/format";
 import { FoldTrigger } from "../common/FoldTrigger";
 
 const MAX_KEYS_SHOWN = 2;
 
-type Trigger = NonNullable<ReturnType<ReturnType<typeof trpc.useUtils>["monitors"]["triggers"]["getData"]>>[number];
+type Trigger = RouterOutputs["monitors"]["triggers"][number];
 
 function describeFired(t: Trigger): { short: string; full: string } {
   const keys = t.groups.filter((g) => g.key);
@@ -98,15 +99,16 @@ interface MonitorTriggersProps {
 }
 
 export const MonitorTriggers = memo(function MonitorTriggers({ monitorId, lastRunAt, since, rangeLabel, onNavigate }: MonitorTriggersProps) {
-  const utils = trpc.useUtils();
-  const query = trpc.monitors.triggers.useQuery({ monitorId, sinceSeconds: sinceToSeconds(since) }, { placeholderData: (prev) => prev, refetchOnMount: "always" });
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const query = useQuery(trpc.monitors.triggers.queryOptions({ monitorId, sinceSeconds: sinceToSeconds(since) }, { placeholderData: (prev) => prev, refetchOnMount: "always" }));
   const triggers = query.data ?? [];
 
   const seenRunAt = useRef(lastRunAt);
   useEffect(() => {
     if (seenRunAt.current === lastRunAt) return;
     seenRunAt.current = lastRunAt;
-    utils.monitors.triggers.invalidate({ monitorId });
+    utils.cache.invalidateQueries(utils.trpc.monitors.triggers.queryFilter({ monitorId }));
   }, [lastRunAt, monitorId, utils]);
 
   const repeatLabels = useMemo(() => {

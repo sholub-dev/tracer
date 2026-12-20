@@ -1,7 +1,9 @@
+import { loadObservation, pruneObservations } from "../../lib/observations.js";
+import { timingFor } from "../../llm/local-timing.js";
 import { clientMessages } from "../../lib/public-messages.js";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { eq, isNotNull, desc, notLike, and, ne, sql } from "drizzle-orm";
+import { eq, gte, isNotNull, desc, notLike, and, sql } from "drizzle-orm";
 import type { UIMessage } from "ai";
 import {
   SESSION_PREFIX,
@@ -10,14 +12,16 @@ import {
   compactionUpTo,
   isAnalysisMessage,
   splitAtAnalysis,
+  turnStart,
+  SESSION_KIND,
 } from "@tracer-sh/shared";
 import { CONFIG } from "../../config.js";
 import { publicProcedure, router } from "../trpc.js";
 import { runInTransaction } from "../../db/driver.js";
-import { chatSessions, agentRuns, monitorTriggers, sessionTimers } from "../../db/schema.js";
+import { chatFiles, chatSessions, checkHistory, agentRuns, monitorTriggers, sessionTimers } from "../../db/schema.js";
 import { generateSessionSummary } from "../../agents/utility/summary.js";
-import { sessionChanged, sessionChanges } from "../../lib/session-events.js";
-import { decodeMessages, encodeMessages } from "../../lib/messages-codec.js";
+import { changed, currentRevision, notifications, sessionChanges } from "../../lib/session-events.js";
+import { decodeMessages, encodeMessages, latestMessages } from "../../lib/messages-codec.js";
 
 const recurringChecks = (id: string) =>
   and(eq(sessionTimers.sessionId, id), isNotNull(sessionTimers.repeatSeconds));
@@ -36,6 +40,8 @@ const AGENT_TYPE_LABELS: Record<string, string> = {
 
 // Matches the expression of idx_sessions_active, so the list reads that index alone.
 const activeAt = sql<number>`coalesce(${chatSessions.activeAt}, ${chatSessions.updatedAt})`;
+
+const revision = sql<string | null>`(select revision from chat_revisions where session_id = ${chatSessions.id})`;
 
 export const sessionsRouter = router({
   list: publicProcedure.query(async ({ ctx }) => {
@@ -74,20 +80,35 @@ export const sessionsRouter = router({
       return { title: row.title, titlePending: row.title === DEFAULT_SESSION_TITLE };
     }),
 
+  observation: publicProcedure.input(z.object({ sessionId: z.string(), id: z.string().min(1) })).query(async ({ ctx, input }) => {
+    const data = await loadObservation(ctx.db, input.sessionId, input.id);
+    return data ? { rows: data.rows } : null;
+  }),
+
+  attachment: publicProcedure.input(z.object({ id: z.string().uuid(), sessionId: z.string() })).query(async ({ ctx, input }) =>
+    (await ctx.db.select({ url: chatFiles.url }).from(chatFiles).where(and(eq(chatFiles.id, input.id), eq(chatFiles.sessionId, input.sessionId))).get())?.url ?? null),
+
+  state: publicProcedure.input(z.object({ id: z.string() })).query(({ ctx, input }) =>
+    ctx.db.select({ revision, status: chatSessions.status }).from(chatSessions).where(eq(chatSessions.id, input.id)).get()),
+
   get: publicProcedure
-    .input(z.object({ id: z.string() }))
+    .input(z.object({ id: z.string(), latest: z.boolean().optional(), before: z.number().int().positive().optional() }))
     .query(async ({ ctx, input }) => {
-      const row = await ctx.db
-        .select()
-        .from(chatSessions)
-        .where(eq(chatSessions.id, input.id))
-        .get();
+      const row = await ctx.db.select({ id: chatSessions.id, title: chatSessions.title, kind: chatSessions.kind,
+        summary: chatSessions.summary, summaryUpTo: chatSessions.summaryUpTo, summaryCreatedAt: chatSessions.summaryCreatedAt,
+        updatedAt: chatSessions.updatedAt, status: chatSessions.status, messages: chatSessions.messages, revision })
+        .from(chatSessions).where(eq(chatSessions.id, input.id)).get();
       if (!row) return null;
-      // Raw JSON string: superjson-walking a large message tree blocks the event loop; the client parses it.
-      return {
-        id: row.id, title: row.title, status: row.status, kind: row.kind, messagesJson: JSON.stringify(clientMessages(decodeMessages(row.messages))), updatedAt: row.updatedAt,
-        summary: row.summary, summaryUpTo: row.summaryUpTo, summaryCreatedAt: row.summaryCreatedAt,
-      };
+      const { messages, ...metadata } = row;
+      const page = input.latest && !input.before && row.kind !== SESSION_KIND.MONITOR && row.kind !== SESSION_KIND.IMPORTED ? latestMessages(messages) : undefined;
+      const all = page?.messages ?? decodeMessages(messages);
+      const before = Math.min(input.before ?? all.length, all.length);
+      const offset = page ? page.offset : input.latest && row.kind !== SESSION_KIND.IMPORTED ? Math.max(0, turnStart(all.slice(0, before)) - 1) : 0;
+      // Keep absolute indices for editing and compaction. Only a public message envelope travels for earlier turns.
+      const headers = all.slice(0, offset).map(({ id, role, parts }, index) => ({
+        id, role, parts: !index && role === "user" && row.kind === SESSION_KIND.MONITOR ? parts.filter(p => p.type === "text") : [],
+      }));
+      return { ...metadata, offset, messagesJson: JSON.stringify([...headers, ...clientMessages(all.slice(offset, before))]) };
     }),
 
   /** The session's pending follow-up timer; a fired one is not shown. */
@@ -96,14 +117,17 @@ export const sessionsRouter = router({
     .query(async ({ ctx, input }) => {
       const row = await ctx.db.select({ fireAt: sessionTimers.fireAt, setAt: sessionTimers.setAt, note: sessionTimers.note, repeat: sessionTimers.repeatSeconds })
         .from(sessionTimers).where(eq(sessionTimers.sessionId, input.id)).get();
-      return row?.fireAt ? { fireAt: row.fireAt, setAt: row.setAt, note: row.note, ...(row.repeat && { repeat: row.repeat }) } : null;
+      const checks = await ctx.db.select({ scheduled: checkHistory.scheduled, started: checkHistory.started, missed: checkHistory.missed, interval: checkHistory.interval })
+        .from(checkHistory).where(eq(checkHistory.sessionId, input.id)).orderBy(desc(checkHistory.scheduled)).all();
+      if (!row?.fireAt && !checks.length) return null;
+      return { fireAt: row?.fireAt ?? null, setAt: row?.setAt ?? 0, note: row?.note ?? "", repeat: row?.repeat, checks };
     }),
 
   cancelChecks: publicProcedure
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
       await ctx.db.delete(sessionTimers).where(recurringChecks(input.id)).run();
-      sessionChanged(input.id);
+      changed("timer", input.id);
     }),
 
   getCost: publicProcedure
@@ -134,8 +158,11 @@ export const sessionsRouter = router({
         reasoning: r.reasoning ?? 0,
       }));
 
-      return { agents };
+      return { agents, timings: timingFor(ctx.db, input.id) };
     }),
+
+  revision: publicProcedure.query(() => currentRevision()),
+  notifications: publicProcedure.subscription(({ signal }) => notifications(signal)),
 
   onChange: publicProcedure.subscription(async function* ({ signal }) {
     for await (const id of sessionChanges(signal)) yield { id };
@@ -145,12 +172,12 @@ export const sessionsRouter = router({
     .input(z.object({ id: z.string() }))
     .mutation(async ({ ctx, input }) => {
       // Only transition "done" → "idle". Never overwrite "streaming" status.
-      await ctx.db
+      const updated = await ctx.db
         .update(chatSessions)
         .set({ status: "idle" })
-        .where(and(eq(chatSessions.id, input.id), ne(chatSessions.status, "streaming")))
-        .run();
-      sessionChanged(input.id);
+        .where(and(eq(chatSessions.id, input.id), eq(chatSessions.status, "done")))
+        .returning({ id: chatSessions.id }).get();
+      if (updated) changed("viewed", input.id);
       return { success: true };
     }),
 
@@ -165,7 +192,7 @@ export const sessionsRouter = router({
         // Keep the firing in monitor history; it just loses its session link.
         await tx.update(monitorTriggers).set({ sessionId: null }).where(eq(monitorTriggers.sessionId, input.id)).run();
       });
-      sessionChanged(input.id);
+      changed("edited", input.id);
       return { success: true };
     }),
 
@@ -207,17 +234,23 @@ export const sessionsRouter = router({
       if (ctx.activeStreams.has(input.id)) {
         throw new TRPCError({ code: "CONFLICT", message: "Cannot truncate while a response is in progress" });
       }
-      await ctx.db
-        .update(chatSessions)
-        .set({
-          messages: encodeMessages(truncated as UIMessage[]),
-          updatedAt: unixNow(),
-          ...(summaryStale ? { summary: null, summaryUpTo: null, summaryCreatedAt: null } : {}),
-        })
-        .where(eq(chatSessions.id, input.id))
-        .run();
-      if (removedCheck) await ctx.db.delete(sessionTimers).where(recurringChecks(input.id)).run();
-      sessionChanged(input.id);
+      await runInTransaction(ctx.db, async tx => {
+        if (ctx.activeStreams.has(input.id)) throw new TRPCError({ code: "CONFLICT" });
+        await tx
+          .update(chatSessions)
+          .set({
+            messages: encodeMessages(truncated as UIMessage[]),
+            updatedAt: unixNow(),
+            ...(summaryStale ? { summary: null, summaryUpTo: null, summaryCreatedAt: null } : {}),
+          })
+          .where(eq(chatSessions.id, input.id))
+          .run();
+        await pruneObservations(tx, input.id, truncated as UIMessage[]);
+        await tx.delete(chatFiles).where(and(eq(chatFiles.sessionId, input.id), gte(chatFiles.messageIndex, input.keepCount))).run();
+        if (removedCheck) await tx.delete(sessionTimers).where(recurringChecks(input.id)).run();
+      });
+      if (removedCheck) changed("timer", input.id);
+      changed("edited", input.id);
       return { success: true, summaryCleared: summaryStale };
     }),
 
@@ -330,6 +363,7 @@ export const sessionsRouter = router({
         .set({ summary, summaryUpTo, summaryCreatedAt })
         .where(eq(chatSessions.id, input.id))
         .run();
+      changed("edited", input.id);
       return { summary, summaryUpTo, summaryCreatedAt };
     }),
 
@@ -352,6 +386,7 @@ export const sessionsRouter = router({
         .set({ summary: input.summary })
         .where(eq(chatSessions.id, input.id))
         .run();
+      changed("edited", input.id);
       return { success: true };
     }),
 
@@ -363,6 +398,7 @@ export const sessionsRouter = router({
         .set({ summary: null, summaryUpTo: null, summaryCreatedAt: null })
         .where(eq(chatSessions.id, input.id))
         .run();
+      changed("edited", input.id);
       return { success: true };
     }),
 });

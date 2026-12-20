@@ -1,7 +1,7 @@
 import { CONFIG } from "../config.js";
 
 const RETRY_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
-const RETRY_AFTER_MAX_MS = 10_000;
+
 
 export interface RetryOptions {
   /** Limit for each attempt. A fresh timeout starts per attempt, so a spent one cannot fail the next. */
@@ -10,15 +10,17 @@ export interface RetryOptions {
   retry?: boolean;
 }
 
-function retryDelay(res: Response | undefined, base: number): number {
-  const seconds = Number(res?.headers.get("retry-after"));
-  if (res && (res.status === 429 || res.status === 503) && Number.isFinite(seconds) && seconds > 0) {
-    return Math.max(base, Math.min(seconds * 1000, RETRY_AFTER_MAX_MS));
-  }
-  return base;
+export function retryAfterMs(value?: string | null): number {
+  if (!value?.trim()) return 0;
+  const ms = Number.isFinite(Number(value)) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
-function wait(ms: number, signal?: AbortSignal | null): Promise<void> {
+export function retryDelay(base: number, retryAfter?: string | null): number {
+  return Math.max(base * (1 + Math.random() * 0.2), retryAfterMs(retryAfter));
+}
+
+export function waitForRetry(ms: number, signal?: AbortSignal | null): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
     const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
@@ -70,11 +72,14 @@ async function fetchOnce(input: string | URL, init: RequestInit, options: RetryO
       if (caller?.aborted || attempt >= delays.length) throw err;
     }
     if (res && (!RETRY_STATUSES.has(res.status) || attempt >= delays.length)) return { res, clear: link.clear };
+    const ms = retryDelay(delays[attempt], res?.headers.get("retry-after"));
+    // Do not retry sooner than requested when waiting would exceed the caller's lifetime.
+    if (res && ms > (options.timeoutMs ?? 2_147_483_647)) return { res, clear: link.clear };
     if (res) {
       link.clear();
       await res.body?.cancel().catch(() => {});
     }
-    await wait(retryDelay(res, delays[attempt]), caller);
+    await waitForRetry(ms, caller);
   }
 }
 

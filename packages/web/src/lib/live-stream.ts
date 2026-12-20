@@ -1,4 +1,4 @@
-import type { UIMessage } from "ai";
+import type { UIMessage, UIMessageChunk } from "ai";
 import { isSteered } from "@tracer-sh/shared";
 
 export type StreamOutcome = "finished" | "ended" | "open" | "failed";
@@ -30,4 +30,28 @@ export function withLiveReply(saved: UIMessage[], msg: UIMessage): UIMessage[] {
     return id !== undefined && !rebuilt.has(id);
   });
   return [...(prior ? loaded.slice(0, -1) : loaded), continues && prior ? { ...msg, parts: [...prior.parts, ...msg.parts] } : msg, ...trailing];
+}
+
+// Coalesce before the SDK clones the message. Every non-text event is an ordering boundary.
+export function batchDeltas(emit: (part: UIMessageChunk) => void) {
+  let pending: Extract<UIMessageChunk, { type: "text-delta" }> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = () => {
+    clearTimeout(timer);
+    if (pending) emit(pending);
+    pending = undefined;
+  };
+  return {
+    push(part: UIMessageChunk) {
+      if (part.type === "text-delta" && pending?.id === part.id) {
+        pending.delta += part.delta;
+        return;
+      }
+      flush();
+      if (part.type !== "text-delta") return emit(part);
+      pending = { ...part };
+      timer = setTimeout(flush, 16);
+    },
+    flush,
+  };
 }

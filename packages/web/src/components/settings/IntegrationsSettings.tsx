@@ -1,10 +1,11 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { IS_IOS } from "../../lib/platform";
 import { ConnectionRow, Group, Row, Section, SkeletonRows, Status, type ConfigField } from "./parts";
 import { JIRA_NOTE, SLACK_NOTE } from "./notes";
@@ -22,15 +23,16 @@ const SLACK_FIELDS: ConfigField[] = [
 ];
 
 export function IntegrationsSettings() {
-  const utils = trpc.useUtils();
-  const jira = trpc.integrations.getJira.useQuery();
-  const slack = trpc.integrations.getSlack.useQuery();
-  const onJira = { onSuccess: () => utils.integrations.getJira.invalidate() };
-  const onSlack = { onSuccess: () => utils.integrations.getSlack.invalidate() };
-  const saveJira = trpc.integrations.saveJira.useMutation(onJira);
-  const removeJira = trpc.integrations.removeJira.useMutation(onJira);
-  const saveSlack = trpc.integrations.saveSlack.useMutation(onSlack);
-  const removeSlack = trpc.integrations.removeSlack.useMutation(onSlack);
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const jira = useQuery(trpc.integrations.getJira.queryOptions());
+  const slack = useQuery(trpc.integrations.getSlack.queryOptions());
+  const onJira = { onSuccess: () => utils.cache.invalidateQueries(utils.trpc.integrations.getJira.queryFilter()) };
+  const onSlack = { onSuccess: () => utils.cache.invalidateQueries(utils.trpc.integrations.getSlack.queryFilter()) };
+  const saveJira = useMutation(trpc.integrations.saveJira.mutationOptions(onJira));
+  const removeJira = useMutation(trpc.integrations.removeJira.mutationOptions(onJira));
+  const saveSlack = useMutation(trpc.integrations.saveSlack.mutationOptions(onSlack));
+  const removeSlack = useMutation(trpc.integrations.removeSlack.mutationOptions(onSlack));
 
   const slackOn = !!slack.data?.configured;
   const jiraOn = !!jira.data?.configured;
@@ -93,10 +95,11 @@ export function IntegrationsSettings() {
 }
 
 function AlertTriageRow() {
-  const utils = trpc.useUtils();
-  const { data: enabled } = trpc.settings.getAlertTriage.useQuery();
-  const { data: providers } = trpc.provider.list.useQuery();
-  const save = trpc.settings.setAlertTriage.useMutation({ onSettled: () => utils.settings.getAlertTriage.invalidate() });
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const { data: enabled } = useQuery(trpc.settings.getAlertTriage.queryOptions());
+  const { data: providers } = useQuery(trpc.provider.list.queryOptions());
+  const save = useMutation(trpc.settings.setAlertTriage.mutationOptions({ onSettled: () => utils.cache.invalidateQueries(utils.trpc.settings.getAlertTriage.queryFilter()) }));
   if (enabled === undefined || !providers) return <SkeletonRows count={1} />;
   if (!providers.some((p) => p.type === "newrelic" && p.connected)) return null;
   return (
@@ -117,7 +120,7 @@ function AlertTriageRow() {
           checked={enabled}
           disabled={save.isPending}
           onCheckedChange={(v) => {
-            utils.settings.getAlertTriage.setData(undefined, v);
+            utils.cache.setQueryData(utils.trpc.settings.getAlertTriage.queryKey(undefined), v);
             save.mutate({ enabled: v }, {
               onSuccess: () => toast(v ? "Alert triage is on" : "Alert triage is off"),
               onError: (e) => toast.error(e.message),
@@ -138,13 +141,14 @@ const SKILL_STATE = {
 } as const;
 
 function AgentSkillGroup() {
-  const utils = trpc.useUtils();
-  const status = trpc.skill.status.useQuery();
-  const install = trpc.skill.install.useMutation({
-    onSettled: () => utils.skill.status.invalidate(),
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const status = useQuery(trpc.skill.status.queryOptions());
+  const install = useMutation(trpc.skill.install.mutationOptions({
+    onSettled: () => utils.cache.invalidateQueries(utils.trpc.skill.status.queryFilter()),
     onSuccess: (_, target) => toast.success(`Installed in ${SKILL_LABELS[target]}`),
     onError: (e) => toast.error(e.message),
-  });
+  }));
 
   return (
     <Group title="Agent skill">

@@ -1,3 +1,4 @@
+import { providerRead } from "../../tools/tool-gate.js";
 import type { Context as HonoContext, Hono } from "hono";
 import { z } from "zod";
 import { and, eq, gte, sql } from "drizzle-orm";
@@ -21,7 +22,7 @@ const analyzeBody = z.object({
 
 /** Direct mode: the message is the provider's own query, run as given; the raw result comes back with no model and no session. */
 async function runDirect(c: HonoContext, context: Context, query: string, provider: string | null | undefined) {
-  await context.providers.whenLoaded();
+  await context.providers.whenLoaded(provider ?? undefined);
   const all = context.providers.getAllProviders().filter((p) => p.connected);
   const chosen = provider ? all.find((p) => p.type === provider) : all.length === 1 ? all[0] : undefined;
   if (!chosen) {
@@ -32,7 +33,7 @@ async function runDirect(c: HonoContext, context: Context, query: string, provid
     return c.json({ status: "error", error: "Direct queries support New Relic and PostHog only." }, 400);
   }
   try {
-    return c.json({ status: "done", mode: "direct", provider: chosen.type, result: await chosen.executeRawQuery(query) });
+    return c.json({ status: "done", mode: "direct", provider: chosen.type, result: await providerRead(chosen, c.req.raw.signal, () => chosen.executeRawQuery(query, c.req.raw.signal)) });
   } catch (err) {
     return c.json({ status: "error", mode: "direct", provider: chosen.type, error: err instanceof Error ? err.message : String(err) }, 502);
   }

@@ -20,6 +20,8 @@ It uses your own API keys. There is no Tracer server, no account and no telemetr
 - **Shares results.** Export a post-mortem as Markdown.
 - **Remembers.** The agent keeps notes across sessions. Each session shows its cost.
 
+By default, the agent decides how many steps an investigation needs. Longer runs and scheduled checks can increase model costs. To set a budget, enter a positive number under **Settings → Agent → Steps per answer**. Set it to **0** to remove the step budget.
+
 ![An investigation in Tracer](docs/screenshots/desktop-investigation.png)
 
 ## Quick start
@@ -124,6 +126,7 @@ Each data source setup tests the connection and explains how to create a read-on
 
 - **Local only.** Tracer talks only to your providers and your LLM, with your keys.
 - **Encrypted at rest.** SQLCipher (AES-256) encrypts the whole database. A copied `.db` file is unreadable without the key.
+- **Saved evidence.** Tracer can retain query results beyond the visible preview in the encrypted database so the agent and reviewer can inspect them later. These extra rows stay on the device that ran the query. Deleting the chat removes its saved results. Synced conversations can still include result previews and attachments. Treat them as sensitive.
 - **Owner-only key file.** Tracer creates a random 256-bit key on first run and writes it to `~/.tracer/db-key` with mode `0600`. On iPhone, the key is in the iOS Keychain.
 - **Owner-only files.** The data folder is `0700`.
 - **Loopback only.** The desktop server listens on `127.0.0.1` and rejects requests for any other host name.

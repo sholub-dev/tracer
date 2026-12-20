@@ -6,7 +6,7 @@ import { alertIssues, monitors, monitorTriggers, sessionTimers } from "../db/sch
 import { CONFIG } from "../config.js";
 import { postSlack, readSlackConfig, recheckUpdate, triageUpdate, type SlackConfig, type SlackPayload } from "../integrations/slack.js";
 import { hasPendingTimer } from "../tools/timer-tool.js";
-import { sessionChanged } from "../lib/session-events.js";
+import { changed } from "../lib/session-events.js";
 import type { AlertSummary } from "./alert-summary.js";
 import { outcomeSummary, type Outcome } from "./repeats.js";
 import { triggerOf } from "./store.js";
@@ -30,7 +30,7 @@ export async function monitorStopped(db: Db, sessionId: string): Promise<boolean
 
 export async function dropTimer(db: Db, sessionId: string): Promise<void> {
   await db.delete(sessionTimers).where(eq(sessionTimers.sessionId, sessionId)).run();
-  sessionChanged(sessionId);
+  changed("timer", sessionId);
 }
 
 const CLOSED_STATES = ["closed", "nr_closed"];

@@ -40,3 +40,18 @@ test("a query returns its results and metadata", async () => {
   const res = await client().query("SELECT 1", { retry: false });
   assert.deepEqual(res.data?.actor.account.nrql.metadata?.messages, ["m"]);
 });
+
+test("alert reads keep distinct thresholds and reject incomplete searches", async () => {
+  const terms = [
+    { priority: "WARNING", threshold: 2, operator: "ABOVE" },
+    { priority: "CRITICAL", threshold: 8, operator: "ABOVE" },
+  ];
+  const nrqlConditions = [{ name: "Orders", __typename: "AlertsNrqlStaticCondition", nrql: { query: "SELECT count(*) FROM Transaction" }, terms }];
+  const search = (nextCursor: string | null) => reply({
+    data: { actor: { account: { alerts: { nrqlConditionsSearch: { nrqlConditions, nextCursor } } } } },
+  });
+  search(null);
+  assert.deepEqual((await client().alertConditions("Orders"))[0].terms, terms);
+  search("more");
+  await assert.rejects(client().alertConditions("Orders"), /Incomplete condition/);
+});

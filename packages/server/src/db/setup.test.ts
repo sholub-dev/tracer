@@ -33,3 +33,14 @@ test("a change to only last_used_at writes no sync row change; a note change doe
   await db.update(toolMemories).set({ note: "m" }).where(eq(toolMemories.toolName, "t")).run();
   assert.ok((await logOf())!.changedAt > 1);
 });
+
+test("opening an existing profile preserves its explicit model choice", async () => {
+  const sqlite = new Database(":memory:");
+  const { setupDriver } = createNodeDb(sqlite);
+  await runSetup(setupDriver);
+  const saved = JSON.stringify({ provider: "google", modelId: "gemini-3.7-flash" });
+  sqlite.prepare("INSERT INTO app_settings (key, value) VALUES ('chat_model', ?)").run(saved);
+  await runSetup(setupDriver);
+  assert.deepEqual(sqlite.prepare("SELECT value FROM app_settings WHERE key = 'chat_model'").get(), { value: saved });
+  sqlite.close();
+});

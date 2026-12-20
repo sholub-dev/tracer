@@ -46,6 +46,7 @@ export type ChatMode = "direct" | "unified";
 export interface AfterCompleteParams {
   lastUserMessage: string;
   lastAssistantText: string;
+  reviewFeedback?: string[];
   sessionId: string;
 }
 

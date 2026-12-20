@@ -16,7 +16,7 @@ Structure it with these sections:
 - **Impact**: Quantified impact based on data discovered (error rates, affected services, latency, etc.)
 - **Timeline**: Chronological sequence of key events and findings with timestamps
 - **Root Cause**: Technical explanation of what caused the issue
-- **Resolution**: What fixed the issue or recommended next steps
+- **Resolution**: Report only verified outcomes and unresolved impact. Do not recommend changes.
 
 Base the report entirely on the investigation data and findings from this conversation. Be specific — include actual error messages, metric values, service names, and query results where relevant.`;
 

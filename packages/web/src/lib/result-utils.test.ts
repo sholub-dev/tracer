@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { periodLabel, pivotCompareWith, readableKey, relativeChange, timelineRows } from "./result-utils";
+import { buildColumns, facetNames, periodLabel, pivotCompareWith, readableKey, relativeChange, timelineRows } from "./result-utils";
 
 test("relativeChange shows the signed change from the previous period", () => {
   assert.equal(relativeChange(2786, 15413), "−82%");
@@ -35,4 +35,13 @@ test("timelineRows orders rows by time and COMPARE WITH periods put current firs
   assert.deepEqual(out.map((r) => r.n), [3, 5]);
   const { periods } = pivotCompareWith([{ comparison: "previous", n: 1 }, { comparison: "current", n: 2 }]);
   assert.deepEqual(periods, ["current", "previous"]);
+});
+
+test("a facet column takes its name from the query's FACET clause", () => {
+  assert.deepEqual(facetNames("SELECT count(*) FROM TransactionError FACET error.class, request.uri SINCE 1 day ago LIMIT 5"), ["Error class", "Request uri"]);
+  assert.deepEqual(facetNames("SELECT count(*) FROM T FACET appName AS App"), ["App"]);
+  assert.deepEqual(facetNames("SELECT count(*) FROM T"), []);
+  const rows = [{ facet: ["HttpError 400", "/sign_in"], count: 5 }];
+  assert.equal(buildColumns(rows, "SELECT count(*) FROM T FACET error.class, request.uri")[1].label, "Request uri");
+  assert.equal(buildColumns(rows)[0].label, "Group 1");
 });

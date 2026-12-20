@@ -59,6 +59,8 @@ export function groupModelsByProvider(
 
 export const AVAILABLE_MODELS = [
   // Google — 75% discount on cache reads, cache writes at full input price
+  {     provider: "google", modelId: "gemini-3.8-flash", inputPrice: 0.75, outputPrice: 3.75, cacheReadMultiplier: 0.25, cacheWriteMultiplier: 1.0,
+    priceAfter: { date: "2027-01-01", inputPrice: 1.50, outputPrice: 7.50 }   },  // intro price through 2026
   { provider: "google",    modelId: "gemini-3.7-flash",           inputPrice: 0.75,  outputPrice: 3.75,  cacheReadMultiplier: 0.25, cacheWriteMultiplier: 1.0,
     priceAfter: { date: "2027-01-01", inputPrice: 1.50, outputPrice: 7.50 } },  // intro price through 2026
   { provider: "google",    modelId: "gemini-3.1-pro-preview",     inputPrice: 2.00,  outputPrice: 12.00, cacheReadMultiplier: 0.25, cacheWriteMultiplier: 1.0 },

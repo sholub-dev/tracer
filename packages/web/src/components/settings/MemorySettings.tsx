@@ -95,7 +95,7 @@ export function MemorySettings() {
   const optimizing = optimize.isPending;
 
   return (
-    <Section title="Memory" description="Lessons the agents saved while querying. They read them before every question.">
+    <Section title="Memory" description="Tracer learns reusable techniques from investigations and considers relevant notes in new chats.">
       <div className="flex flex-wrap items-center gap-2">
         <SegmentedControl
           label="Filter memories by source"

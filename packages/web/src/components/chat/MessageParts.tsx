@@ -1,7 +1,7 @@
 import React from "react";
 import type { UIMessage } from "ai";
 import { Download, FileText } from "lucide-react";
-import { findAnalysisMarker, findingSources } from "@tracer-sh/shared";
+import { findAnalysisMarker } from "@tracer-sh/shared";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { cn, isInlineFileUrl } from "@/lib/utils";
@@ -10,8 +10,10 @@ import type { AskState } from "../../lib/ask-card";
 import { AskCard } from "./AskCard";
 import { FindingCard } from "./FindingCard";
 import { ReasoningBlock } from "./ReasoningBlock";
-import { OtherToolPart, ProviderStep, ResultCard, isAskPart, isHiddenPart, isProviderTool, type ToolPart } from "./ToolParts";
-import { latestCard, matchSources } from "../../lib/finding-card";
+import { ActivityGroup } from "./ActivityGroup";
+import { activityStatus } from "./activity";
+import { OtherToolPart, ProviderStep, ResultCard, isAskPart, isHiddenPart, isProviderTool, stepResults, type ToolPart } from "./ToolParts";
+import { chartSources, latestCard, matchSources } from "../../lib/finding-card";
 import { ANSWER_PROSE, ANSWER_PROSE_COMPACT } from "./prose";
 
 type Part = UIMessage["parts"][number];
@@ -121,24 +123,31 @@ export const MessageParts = React.memo(
     const stepParts = parts.filter((p) => isProviderTool(p.type)) as ToolPart[];
     // Sources show once the card has finished streaming, so the list does not grow while the card does.
     const streamingCard = parts.some((p) => p.type === "tool-report_finding" && (p as ToolPart).state === "input-streaming");
-    const sources = live && !streamingCard ? findingSources(live.card) : [];
-    const matched = matchSources(sources, stepParts);
-    const cited = new Set(matched.flatMap((p) => (p ? [p.toolCallId] : [])));
-    const evidence = sources.length > 0 && (
-      <section aria-label="Evidence" className="space-y-3">
-        <ol className="space-y-3">
-          {sources.map((title, i) => {
-            const part = matched[i];
-            return (
-              <li key={title.toLowerCase()}>
-                {part ? <ResultCard part={part} /> : <p className="rounded-xl border bg-card p-4 text-sm font-medium text-foreground shadow-sm [overflow-wrap:anywhere]">{title}</p>}
-              </li>
-            );
-          })}
-        </ol>
-      </section>
-    );
+    const lookup = (title: string) => matchSources([title], stepParts, live?.citedCalls)[0] as ToolPart | undefined;
+    const rowsOfSource = (title: string) => {
+      const part = lookup(title);
+      if (!part) return;
+      const reads = stepResults(part);
+      if (reads.length !== 1) return;
+      const data = reads[0].data;
+      return Array.isArray(data) && data.every((r) => r !== null && typeof r === "object") ? (data as Record<string, unknown>[]) : undefined;
+    };
 
+    const evidence = new Set<ToolPart>();
+    let trend: ToolPart | undefined;
+    if (live && !streamingCard) {
+      for (const source of chartSources(live, rowsOfSource)) {
+        const part = lookup(source);
+        const rows = rowsOfSource(source);
+        if (!part || !rows) continue;
+        if (!trend && typeof rows[0]?.beginTimeSeconds === "number") trend = part;
+        else evidence.add(part);
+      }
+    }
+
+    const activity: React.ReactNode[] = [];
+    // Text that a later step or the card follows is the agent thinking aloud, so it joins the activity.
+    const lastVisible = parts.findLastIndex((p) => p.type !== "text" && !isHiddenPart(p as ToolPart) && !isAskPart(p.type));
     const before: Entry[] = [];
     const inside: Entry[] = [];
     let target = before;
@@ -150,25 +159,39 @@ export const MessageParts = React.memo(
         if (marker.kind !== "card") return;
       }
       if (i === cardIdx && live) {
-        target.push({ key, node: <React.Fragment key={key}><FindingCard card={live.card} revising={live.revising} compact={compact} />{evidence}</React.Fragment> });
+        target.push({           key, node: (
+          <FindingCard key={key} card={live} compact={compact}>
+            {trend && <ResultCard part={trend} inline />}
+          </FindingCard>
+        )         });
+        if (evidence.size) target.push({           key: key + "-sources", node: (
+          <section key="sources" aria-label="Evidence" className="space-y-3">
+            {Array.from(evidence, part => <ResultCard key={part.toolCallId} part={part} />)}
+          </section>
+        )         });
         return;
       }
-      if (isHiddenPart(part as ToolPart) || isAskPart(part.type)) return;
-      if (part.type === "text") target.push(text(key, part.text));
-      else if (part.type === "reasoning") target.push({ key, step: true, node: <li key={key}><ReasoningBlock content={part.text} isAnimating={isAnimating} /></li> });
+      if (part === trend || evidence.has(part as ToolPart) || isHiddenPart(part as ToolPart) || isAskPart(part.type)) return;
+      // The card is the answer: text a model streams after it is not shown.
+      if (cardIdx >= 0 && i > cardIdx && (part.type === "text" || part.type === "reasoning")) return;
+      if (part.type === "text") {
+        if (i < lastVisible && part.text.trim()) activity.push(<li key={key}><Markdown text={part.text} isAnimating={false} className="max-w-[68ch] text-sm leading-relaxed text-ink-2" /></li>);
+        else target.push(text(key, part.text));
+      } else if (part.type === "reasoning") activity.push(<li key={key}><ReasoningBlock content={part.text} isAnimating={isAnimating} /></li>);
       else if (part.type === "file") target.push({ key, node: <FileAttachment key={key} part={part as FilePartLike} /> });
-      else if (isProviderTool(part.type)) target.push({ key, step: true, node: <ProviderStep key={key} part={snapshot(part)} isAnimating={isAnimating} cited={cited.has((part as ToolPart).toolCallId)} /> });
+      else if (isProviderTool(part.type)) activity.push(<ProviderStep key={key} part={snapshot(part)} isAnimating={isAnimating} />);
       else if (part.type.startsWith("tool-")) target.push({ key, step: true, node: <li key={key} className="empty:hidden"><OtherToolPart part={snapshot(part)} isAnimating={isAnimating} /></li> });
     });
 
     return (
       <div className={cn("space-y-4", compact && "space-y-3")}>
+        {activity.length > 0 && <ActivityGroup status={activityStatus(parts, isAnimating)}>{activity}</ActivityGroup>}
         {flow(before)}
         {inside.length > 0 && (
           <section
             key="analysis"
             aria-label="Analysis"
-            // On a phone the box runs edge to edge, so the cards inside are as wide as the chat input.
+            data-summary={live ? true : undefined}
             className={cn(
               "space-y-4 rounded-lg border border-primary/20 bg-primary-tint px-5 py-4",
               compact ? "space-y-3 px-4 py-3" : "max-sm:-mx-4 max-sm:rounded-none max-sm:border-x-0 max-sm:px-4",

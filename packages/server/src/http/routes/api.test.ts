@@ -37,3 +37,29 @@ test("analyze accepts a UUID session id and a long message", async () => {
   assert.equal(res.body.sessionId, sessionId);
   assert.match(res.body.error ?? "", /api key not configured/i);
 });
+
+test("direct mode runs the query as given on the one connected provider and returns the raw result", async () => {
+  const { db, setupDriver } = createNodeDb(new Database(":memory:"));
+  await runSetup(setupDriver);
+  const providers = new ProviderRegistry();
+  const seen: string[] = [];
+  providers.register({ type: "newrelic", connected: true, executeRawQuery: async (q: string) => { seen.push(q); return [{ count: 3 }]; } } as never);
+  providers.register({ type: "posthog", connected: false, executeRawQuery: async () => assert.fail("offline") } as never);
+  const app = new Hono();
+  registerApiRoutes(app, { db, providers, activeStreams: new Map() });
+  const post = async (body: unknown) => {
+    const res = await app.request("/api/v1/analyze", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: res.status, body: await res.json() };
+  };
+  assert.deepEqual(await post({ mode: "direct", message: "SELECT count(*) FROM Transaction" }), { status: 200, body: { status: "done", mode: "direct", provider: "newrelic", result: [{ count: 3 }] } });
+  assert.deepEqual(seen, ["SELECT count(*) FROM Transaction"]);
+  const missing = await post({ mode: "direct", message: "x", provider: "gcp" });
+  assert.equal(missing.status, 400);
+  assert.equal((await post({ mode: "direct", message: "x", provider: "posthog" })).status, 400);
+  assert.equal((await post({ mode: "direct", message: "x", sessionId: "session" })).status, 400);
+  providers.register({ type: "gcp", connected: true, executeRawQuery: async () => assert.fail("MCP") } as never);
+  assert.equal((await post({ mode: "direct", message: "x" })).status, 400);
+  assert.equal((await post({ mode: "direct", message: "x", provider: "gcp" })).status, 400);
+  assert.deepEqual(seen, ["SELECT count(*) FROM Transaction"]);
+  assert.match(missing.body.error, /not connected \(connected: newrelic\)/);
+});

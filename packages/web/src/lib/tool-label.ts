@@ -11,6 +11,8 @@ export function smallToolLabel(
   // Timer calls saved before 0.7.22 name the text `note`.
   const text = part.input?.message ?? part.input?.note;
   const note = typeof text === "string" && text ? `: ${text}` : "";
+  if (typeof output.checks === "number" && typeof output.dueAt === "string")
+    return `${output.checks} follow-ups scheduled, first at ${output.dueAt}${note}`;
   if (typeof output.dueAt === "string") return `${spec.done} for ${output.dueAt}${note}`;
   if (part.type === "tool-report_issue_status" && Array.isArray(part.input?.issues)) {
     const statuses = [...new Set((part.input.issues as Array<{ status?: string }>).map((i) => i.status).filter(Boolean))];

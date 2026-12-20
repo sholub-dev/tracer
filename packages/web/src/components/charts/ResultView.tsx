@@ -1,11 +1,12 @@
 import { Fragment, lazy, memo, Suspense, useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import { mislabeledTransactionCount } from "@tracer-sh/shared";
 import { Button } from "@/components/ui/button";
 import { TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
 import { Markdown } from "../../lib/markdown";
 import { hasErrorOutput } from "../../lib/chat-utils";
 import type { Threshold } from "./ChartView";
-import { HIDDEN_KEYS, dropFlattenedRowCopies, formatValue, isNumericGroup, isPercentileResult, buildColumns, pivotCompareWith, timelineRows, coerceNumeric, periodLabel, relativeChange, type Column } from "../../lib/result-utils";
+import { HIDDEN_KEYS, dropFlattenedRowCopies, formatValue, isNumericGroup, isPercentileResult, buildColumns, pivotCompareWith, timelineRows, coerceNumeric, periodLabel, percentileColumns, relativeChange, type Column } from "../../lib/result-utils";
 import { KeyFigures } from "./KeyFigures";
 import { LEGEND_RESERVE } from "./legend-reserve";
 
@@ -101,7 +102,7 @@ function CappedRows<T>({ items, colSpan, render, totalRows }: { items: readonly 
       {totalRows != null && totalRows > items.length && (
         <TableRow className="hover:bg-transparent">
           <TableCell colSpan={colSpan} className="py-1 text-xs text-muted-foreground">
-            First {items.length} of {totalRows} rows saved
+            Showing the first {items.length} of {totalRows} rows
           </TableCell>
         </TableRow>
       )}
@@ -181,12 +182,18 @@ function ValueList({ label, items, totalRows }: { label: string; items: readonly
   );
 }
 
-export default memo(function ResultView({ data, containerSize, threshold, totalRows, provider }: { data: unknown; containerSize?: ContainerSize; threshold?: Threshold; totalRows?: number; provider?: string }) {
+export default memo(function ResultView({ data, containerSize, threshold, totalRows, provider, query }: { query?: string; data: unknown; containerSize?: ContainerSize; threshold?: Threshold; totalRows?: number; provider?: string }) {
   // One array per result, so charts keep their memos and an expanded table stays expanded when the view re-renders.
-  const normalized = useMemo(
-    () => dropFlattenedRowCopies(data, provider),
-    [data, provider],
-  );
+  const normalized = useMemo(() => {
+    const rows = dropFlattenedRowCopies(data, provider);
+    if (provider !== "newrelic" || !Array.isArray(rows) || !rows.every(r => r && typeof r === "object")) return rows;
+    const alias = query && mislabeledTransactionCount(query);
+    // Older tool results may label the denominator as errors. Preserve both
+    // the underlying query and the original field name for inspection.
+    const corrected = alias ? rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) =>
+      [key === alias ? "Transactions (aliased as " + alias + ")" : key, value]))) : rows;
+    return percentileColumns(corrected);
+  }, [data, provider, query]);
 
   // Markdown summary from LLM summarizer
   if (typeof data === "string") {
@@ -270,7 +277,7 @@ export default memo(function ResultView({ data, containerSize, threshold, totalR
       <ResultTable
         head={
           <>
-            <Th>{facetLabel}</Th>
+            <TableHead className="sticky left-0 h-8 bg-card px-3 text-xs font-medium text-muted-foreground">{facetLabel}</TableHead>
             {valueKeys.map((k) => [
               ...periods.map((p) => <Th key={`${k}-${p}`} numeric>{valueKeys.length > 1 ? `${k} (${periodLabel(p)})` : periodLabel(p)}</Th>),
               paired && <Th key={`${k}-change`} numeric>{valueKeys.length > 1 ? `${k} (Change)` : "Change"}</Th>,
@@ -283,7 +290,9 @@ export default memo(function ResultView({ data, containerSize, threshold, totalR
           colSpan={1 + valueKeys.length * (periods.length + (paired ? 1 : 0))}
           render={(group, i) => (
             <TableRow key={i} className="hover:bg-muted/40">
-              <Td><CellValue value={group.label} colKey={facetLabel} /></Td>
+              <TableCell className="sticky left-0 max-w-[300px] bg-card px-3 py-1.5 whitespace-normal text-foreground">
+                <span className="block min-w-[min(40vw,14rem)] [overflow-wrap:anywhere]">{formatValue(group.label, facetLabel)}</span>
+              </TableCell>
               {valueKeys.map((k) => [
                 ...periods.map((p) => (
                   <Td key={`${k}-${p}`} numeric><CellValue value={group.byPeriod.get(p)?.[k]} colKey={k} /></Td>
@@ -297,7 +306,7 @@ export default memo(function ResultView({ data, containerSize, threshold, totalR
     );
   }
 
-  const columns = buildColumns(rows);
+  const columns = buildColumns(rows, query);
   const metricKeys = columns.filter((c) => !c.key.startsWith("facet"));
   const isScalar =
     rows.length === 1 &&

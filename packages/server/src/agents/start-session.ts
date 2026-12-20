@@ -16,6 +16,8 @@ export interface StartSessionOptions {
   sessionId: string;
   kind: SessionKind;
   message: string;
+  /** Scheduled observation boundary in epoch milliseconds. */
+  referenceTime?: number;
   /** Fixed title; skips AI title generation. */
   title?: string;
   /** Scope to one provider in direct mode; unified when omitted. */
@@ -41,7 +43,7 @@ export async function startAgentSession(
 
 async function start(
   context: Context,
-  { sessionId, kind, message, title, provider, onComplete, tools }: StartSessionOptions,
+  { sessionId, kind, message, title, provider, onComplete, tools, referenceTime }: StartSessionOptions,
 ): Promise<{ ok: true } | { error: string }> {
   // runChatAgent's upserts never touch `kind`, so it survives the run; resumed sessions keep theirs.
   const now = unixNow();
@@ -73,6 +75,7 @@ async function start(
 
   const result = await runChatAgent({
     sessionId,
+    referenceTime,
     messages,
     summary,
     summaryUpTo,

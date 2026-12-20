@@ -8,7 +8,7 @@ import type { AfterCompleteParams, ChatToolMemoryContext, ChatToolOptions, Provi
 import type { Db } from "../db/driver.js";
 import { memoryOperations } from "../db/schema.js";
 import { runMemoryAgent } from "../agents/utility/memory.js";
-import { injectMemories, isEmptyQuery, isFailedQuery, type ProviderQuery } from "../agents/chat/query-records.js";
+import { injectMemories, type ProviderQuery } from "../agents/chat/query-records.js";
 import { capQuery } from "../lib/messages-codec.js";
 import { beginAnalysisTool, ANALYSIS_TOOL_NAME } from "./analysis-tool.js";
 import { fence, TOOL_RESULT_TAG } from "../lib/fence.js";
@@ -28,7 +28,14 @@ export function isErrorText(text: string): boolean {
 export function toolModelOutput(output: unknown): { type: "text"; value: string } {
   if (output && typeof output === "object" && "analysis" in output) {
     // Analysis carries raw query data, so a tag inside it must not end the wrapper.
-    return { type: "text", value: fence(TOOL_RESULT_TAG, (output as { analysis: string }).analysis) };
+    const { analysis, parts } = output as { analysis: string; parts?: { results?: unknown; totalRows?: number }[] };
+    const incomplete = parts?.some(({ results, totalRows }) => {
+      if (Array.isArray(results)) return totalRows !== undefined && totalRows > results.length;
+      const page = results as Record<string, unknown> | null;
+      return page?.nextPageToken || page?.next_page_token || page?.hasMore || page?.has_more || page?.truncated;
+    });
+    const text = incomplete ? analysis + "\nSaved rows are incomplete. Check pagination and coverage." : analysis;
+    return { type: "text", value: fence(TOOL_RESULT_TAG, text) };
   }
   if (output && typeof output === "object" && "error" in output) {
     // Error text comes from the data source too.
@@ -50,9 +57,7 @@ export function buildAfterComplete(opts: {
   const { providerType, db, memoryContext, collectedQueries } = opts;
 
   return (params: AfterCompleteParams) => {
-    if (!db || !memoryContext) return;
-    // A clean turn (rows everywhere) teaches nothing about the query language; only an error or an empty result can.
-    if (!collectedQueries.some((q) => isFailedQuery(q) || isEmptyQuery(q))) return;
+    if (!db || !memoryContext || !collectedQueries.length) return;
     const sessionId = params.sessionId;
 
     void (async () => {
@@ -69,9 +74,8 @@ export function buildAfterComplete(opts: {
         providerType,
         db,
         existingMemories: memoryContext.existingMemories,
-        task: `[Direct conversation] ${params.lastUserMessage}`,
-        analysisText: params.lastAssistantText,
         collectedQueries,
+        reviewFeedback: params.reviewFeedback,
         sessionId,
       });
     })().catch((err) => {
@@ -119,21 +123,41 @@ export function queryTool(opts: {
   description: string;
   queryDescription: string;
   collectedQueries: ProviderQuery[];
-  run: (query: string, signal: AbortSignal | undefined) => Promise<{ rows: unknown; analysis: string }>;
+  run: (query: string, signal: AbortSignal | undefined) => Promise<{ rows: unknown; analysis: string; window?: { begin: number; end: number } }>;
   errorMessage?: (err: unknown, query: string) => string;
 }): Tool {
-  const { collectedQueries, run, errorMessage = (err) => (err instanceof Error ? err.message : String(err)) } = opts;
+  const { collectedQueries, run, errorMessage = err => (err instanceof Error ? err.message : String(err)) } = opts;
+  // Coalesce only simultaneous, byte-identical reads in one provider instance and cancellation scope.
+  // Release on settlement so moving windows, late telemetry and retries always get a fresh read.
+  const pending = new Map<string, { signal?: AbortSignal; result: Promise<Awaited<ReturnType<typeof run>> & { observedAt: number }> }>();
   return tool({
     description: opts.description,
     inputSchema: z.object({
       query: z.string().describe(opts.queryDescription),
-      title: z.string().optional().describe("Plain title of what this query measures, read by a person and cited by the answer card."),
+      refresh: z.boolean().optional().describe("Force an independent read even if the same query is currently running."),
+      title: z
+        .string()
+        .optional()
+        .describe("Plain title of what this query measures, read by a person and cited by the answer card."),
     }),
-    execute: async ({ query }, options) => {
+    execute: async ({ query, refresh }, options) => {
+      const signal = options?.abortSignal;
+      const active = pending.get(query);
       try {
-        const { rows, analysis } = await run(query, options?.abortSignal);
+        if (!refresh && active && active.signal === signal && !signal?.aborted) {
+          const { rows, analysis, observedAt, window } = await active.result;
+          return {
+            parts: [capQuery({ type: "query" as const, query, results: rows, observedAt, ...(window && { window }) })],
+            analysis: "Same observation as a concurrent read. This is not independent evidence.\n" + analysis,
+          };
+        }
+        const result = run(query, signal).then(data => ({ ...data, observedAt: Date.now() }));
+        if (!refresh && !active) pending.set(query, { signal, result });
+        const { rows, analysis, observedAt, window } = await result.finally(() => {
+          if (pending.get(query)?.result === result) pending.delete(query);
+        });
         collectedQueries.push({ query, results: rows });
-        return { parts: [capQuery({ type: "query" as const, query, results: rows })], analysis };
+        return { parts: [capQuery({ type: "query" as const, query, results: rows, observedAt, ...(window && { window }) })], analysis };
       } catch (err) {
         const message = errorMessage(err, query);
         collectedQueries.push({ query, results: { error: message } });

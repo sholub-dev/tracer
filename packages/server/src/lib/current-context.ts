@@ -41,7 +41,7 @@ export async function getCurrentDateBlock(db?: Db, providerTypes: readonly strin
   return `## Current Date
 ${formatNow(timezone, false)}. The exact current time is given with the user's latest message.
 
-The user's timezone is ${timezone}. Always report times in it, with the zone label (e.g. "14:00 PDT"); convert any UTC ("Z") times first.${lines}`;
+The user's timezone is ${timezone}. For dated instants use the local clock and zone label at the event date, accounting for daylight saving. Preserve the original clock and zone when a date or offset is missing.${lines}`;
 }
 
 export async function getCurrentTimeText(db?: Db): Promise<string> {

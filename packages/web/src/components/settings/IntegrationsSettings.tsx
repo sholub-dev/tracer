@@ -37,7 +37,7 @@ export function IntegrationsSettings() {
   const jiraDomain = jira.data?.config?.domain;
 
   return (
-    <Section title="Integrations" description="Where Tracer posts its findings and files follow-up work.">
+    <Section title="Integrations" description="Monitor notifications and connected services.">
       <Group>
         {slack.isLoading || jira.isLoading ? (
           <SkeletonRows count={2} />
@@ -65,7 +65,7 @@ export function IntegrationsSettings() {
             />
             <ConnectionRow
               name="Jira"
-              detail={jiraDomain ? (jiraDomain.includes(".") ? jiraDomain : `${jiraDomain}.atlassian.net`) : "Read issues and post comments"}
+              detail={jiraDomain ? (jiraDomain.includes(".") ? jiraDomain : `${jiraDomain}.atlassian.net`) : "Unavailable to investigations"}
               tone={jiraOn ? "ok" : "off"}
               status={jiraOn ? "Connected" : "Not connected"}
               connected={jiraOn}
@@ -79,7 +79,7 @@ export function IntegrationsSettings() {
                 label: "Disconnect",
                 past: "disconnected",
                 title: "Disconnect Jira?",
-                description: "The agent can no longer read issues or post comments.",
+                description: "Tracer will remove the saved Jira connection.",
                 onConfirm: () => removeJira.mutateAsync(),
               }}
             />
@@ -105,26 +105,11 @@ function AlertTriageRow() {
       label="Alert triage"
       className="items-start"
       description={
-        <>
-          <p>
-            <strong className="font-semibold text-ink-2">Off:</strong> monitors post their analysis as usual.
-            Nothing changes in New Relic.
-          </p>
-          <p>
-            <strong className="font-semibold text-ink-2">On:</strong> Tracer acts on the New Relic issue behind each alert
-            of monitors on NrAiIncident. Notifications go to Slack when it is connected.
-          </p>
-          <ul className="mt-1 ml-4 list-disc space-y-0.5">
-            <li>Stopped: acks, then closes it (JSM closes its alert). Notifies you if severity is high.</li>
-            <li>
-              Ongoing or recurring: no ack, no close, so JSM keeps escalating. Notifies you; the agent sets its own follow-up
-              timer and acks and closes it once it stops.
-            </li>
-            <li>Status unknown or close failed: leaves it open, notifies you.</li>
-            <li>Closed 3 times in 24h and it keeps coming back: stops closing, notifies you.</li>
-            <li>Still ongoing after 24h: stops following up, notifies you.</li>
-          </ul>
-        </>
+        <p>
+          For monitors on NrAiIncident, Tracer checks each issue and reports whether the signal stopped, is ongoing,
+          has recurred or remains unclear. Tracer can recheck ongoing issues and notify you in Slack when connected.
+          It never acknowledges or closes issues in New Relic.
+        </p>
       }
       control={
         <Switch

@@ -3,7 +3,7 @@ import { unixNow, type MemoryInjection } from "@tracer-sh/shared";
 import type { Db } from "../db/driver.js";
 import { chatSessions, toolMemories } from "../db/schema.js";
 import { CONFIG } from "../config.js";
-import { enforceNoteLength, normalizeNote, sanitizeNote } from "./memory-executor.js";
+import { unsafeMemory, enforceNoteLength, normalizeNote, sanitizeNote } from "./memory-executor.js";
 import { decodeMessages } from "../lib/messages-codec.js";
 
 type NoteRow = { id: number; toolName: string; note: string | null; createdAt?: number };
@@ -22,7 +22,7 @@ function prepareNotes(rows: NoteRow[]): Note[] {
   for (const r of [...rows].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || a.id - b.id)) {
     const note = enforceNoteLength(sanitizeNote(r.note ?? ""));
     const key = normalizeNote(note);
-    if (!note || seen.has(key)) continue;
+    if (!note || seen.has(key) || unsafeMemory(note)) continue;
     seen.add(key);
     notes.push({ id: r.id, toolName: r.toolName, note, createdAt: r.createdAt ?? 0 });
   }

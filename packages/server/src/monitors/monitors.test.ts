@@ -56,12 +56,12 @@ test("evaluateCondition applies each operator", () => {
 test("extractGroups handles no facet, facet string, facet array and nulls", () => {
   assert.deepEqual(extractGroups([{ count: 4 }]), [{ key: "", count: 4, additive: true }]);
   assert.deepEqual(
-    extractGroups([{ facet: "svc-a", "entity.name": "svc-a", count: 2 }, { facet: "svc-b", "entity.name": "svc-b", count: 3 }]),
-    [{ key: "svc-a", count: 2, additive: true }, { key: "svc-b", count: 3, additive: true }],
+    extractGroups([{ facet: "demo-a", "entity.name": "demo-a", count: 2 }, { facet: "demo-b", "entity.name": "demo-b", count: 3 }]),
+    [{ key: "demo-a", count: 2, additive: true }, { key: "demo-b", count: 3, additive: true }],
   );
   assert.deepEqual(
-    extractGroups([{ facet: ["svc-a", 500], appName: "svc-a", httpResponseCode: 500, count: 7 }]),
-    [{ key: "svc-a, 500", count: 7, additive: true }],
+    extractGroups([{ facet: ["demo-a", 500], appName: "demo-a", httpResponseCode: 500, count: 7 }]),
+    [{ key: "demo-a, 500", count: 7, additive: true }],
   );
   assert.deepEqual(extractGroups([{ facet: 500, httpResponseCode: 500, count: 500 }]), [{ key: "500", count: 500, additive: true }]);
   assert.deepEqual(extractGroups([{ "uniqueCount.x": null }]), [{ key: "", count: 0, additive: true }]);

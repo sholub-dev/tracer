@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isEmptyQuery, isFailedQuery } from "../agents/chat/query-records.js";
-import { buildAfterComplete, isErrorText, toolModelOutput } from "./provider-tool-helpers.js";
+import { buildAfterComplete, isErrorText, toolModelOutput, queryTool } from "./provider-tool-helpers.js";
 
 const params = { sessionId: "s", lastUserMessage: "q", lastAssistantText: "a" } as never;
 
@@ -26,8 +26,8 @@ test("error and empty results are told apart from rows", () => {
   assert.equal(isEmptyQuery({ query: "q", results: [{ a: 1 }] }), false);
 });
 
-test("a clean turn skips the memory agent; an error or empty result runs it", () => {
-  assert.equal(started([{ query: "q", results: [{ a: 1 }] }]), false);
+test("review every turn that queried this source, including clean runs", () => {
+  assert.equal(started([{ query: "q", results: [{ a: 1 }] }]), true);
   assert.equal(started([]), false);
   assert.equal(started([{ query: "q", results: [{ a: 1 }] }, { query: "q2", results: { error: "x" } }]), true);
   assert.equal(started([{ query: "q", results: [] }]), true);
@@ -66,4 +66,44 @@ test("the text of a failed call is told from a result, with and without its wrap
   assert.equal(isErrorText("Error: bad query"), true);
   assert.equal(isErrorText("Error:\nbad query"), true);
   assert.equal(isErrorText(toolModelOutput({ analysis: "Error rate by host\na,1" }).value), false);
+});
+
+test("only simultaneous identical reads sharing cancellation coalesce, never refreshes or retries", async () => {
+  let calls = 0;
+  const provider = queryTool({
+    description: "test",
+    queryDescription: "test",
+    collectedQueries: [],
+    run: async query => {
+      calls++;
+      if (query === "fail") throw new Error("failed");
+      return { rows: [{ n: calls }], analysis: "result" };
+    },
+  });
+  const read = (query: string, refresh = false, abortSignal?: AbortSignal) =>
+    provider.execute!({ query, refresh }, { abortSignal, toolCallId: "read", messages: [], context: {} });
+  const results = await Promise.all([
+    read("x"),
+    read("x"),
+    read("x", true),
+    read("x", false, new AbortController().signal),
+    read("X"),
+  ]);
+  assert.equal(calls, 4);
+  assert.match(JSON.stringify(results[1]), /not independent/);
+  await read("x");
+  await read("fail");
+  await read("fail");
+  assert.equal(calls, 7);
+});
+
+test("coalesced results preserve the same observation instant and measurement window", async () => {
+ const window = { begin: 1000, end: 2000 };
+ const provider = queryTool({ description: "read", queryDescription: "read", collectedQueries: [], run: async () => ({ rows: [{ n: 4 }], analysis: "four", window }) });
+ const read = () => provider.execute!({ query: "query" }, { toolCallId: "r", messages: [], context: {} });
+ const results = await Promise.all([read(), read()]) as { parts: { observedAt: number; window: typeof window }[] }[];
+ const [first, second] = results.map(r => r.parts[0]);
+ assert.equal(first.observedAt, second.observedAt);
+ assert.ok(first.observedAt > window.end);
+ assert.deepEqual(first.window, window);
 });

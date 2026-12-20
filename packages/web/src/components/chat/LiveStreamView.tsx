@@ -37,6 +37,7 @@ export function LiveStreamView({ sessionId, initialMessages, onComplete, header,
   const [messages, setMessages] = useState<UIMessage[]>(initialMessages);
   // The parent unmounts this view a moment after the run ends; until then nothing should look busy.
   const [over, setOver] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const initialMessagesRef = useRef(initialMessages);
   initialMessagesRef.current = initialMessages;
   const onCompleteRef = useRef(onComplete);
@@ -106,6 +107,7 @@ export function LiveStreamView({ sessionId, initialMessages, onComplete, header,
           } else if (res.ok && res.body && res.headers.get("content-type")?.startsWith("text/event-stream")) {
             opened = true;
             setOver(false);
+            setReconnecting(false);
             await readEventStream(res.body, (event, data) => {
               resetIdle();
               if (event === "part") {
@@ -136,6 +138,7 @@ export function LiveStreamView({ sessionId, initialMessages, onComplete, header,
           // a restart is about to resume the run, so subscribe again.
           if (finished) return;
         }
+        if (!ended) setReconnecting(true);
         if (opened) notified = nextEndState(notified, "open").notified;
         if (!woken) {
           await new Promise<void>((resolve) => {
@@ -172,6 +175,7 @@ export function LiveStreamView({ sessionId, initialMessages, onComplete, header,
         header={header?.(!over)}
         dock={
           <>
+            {!over && <ActivityLine message={messages[lastIdx]} reconnecting={reconnecting} />}
             <FollowUpTimerBar sessionId={sessionId} />
             <Composer
               value=""
@@ -200,7 +204,6 @@ export function LiveStreamView({ sessionId, initialMessages, onComplete, header,
             piece={!last}
           />
         ))}
-        <ActivityLine active={!over} />
       </Transcript>
     </div>
   );

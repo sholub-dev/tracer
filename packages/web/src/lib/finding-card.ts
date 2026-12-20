@@ -1,22 +1,34 @@
 import { hasErrorOutput } from "./chat-utils";
-import { CONFIDENCE, FINDING_KIND, VERDICT, cardRejected, asUnverified, cardUnchecked, normalizeFinding, type Finding } from "@tracer-sh/shared";
+import { containsAdvice, protectedText, CONFIDENCE, FINDING_KIND, NOVELTY, VERDICT, cardRejected, asUnverified, cardUnchecked, normalizeFinding, withCheck, type Finding } from "@tracer-sh/shared";
 
 export interface CardData {
   kind?: Finding["kind"];
   verdict?: Finding["verdict"];
+  novelty?: Finding["novelty"];
   confidence?: Finding["confidence"];
   title: string;
   answer: string;
-  explanation: { statement: string; source: string }[];
+  explanation: Finding["explanation"];
+  incomplete?: boolean;
+  baselineMissing?: boolean;
+  trend?: string;
+  citedCalls?: Set<string>;
+  cause?: { line?: string; alertLine?: string; notShown?: string[]; maybe?: { statement: string; check: string } };
   unknown: string;
   action: string;
 }
 
-type CardPart = { type: string; state?: string; input?: unknown; output?: unknown };
+type CardPart = { type: string; toolCallId?: string; state?: string; input?: unknown; output?: unknown };
 
 const LEGACY = ["headline", "rootCause", "chain", "impact", "gap", "details", "points", "evidence", "happened", "cause", "toConfirm"];
 
 const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+
+/** A note that says nothing ("None", "N/A", "Nothing to report") is no note. */
+const said = (v: unknown) => {
+  const t = str(v);
+  return /^(none|n\/a|nothing|nil|no action taken)\s*[.!]?\s*$/i.test(t) || /^none\s*[.:]/i.test(t) ? "" : t;
+};
 
 const oneOf = <T extends string>(list: readonly T[], v: unknown) => list.find((x) => x === v);
 
@@ -37,41 +49,88 @@ export function partialFinding(input: unknown, streaming = false): CardData | nu
     kind,
     verdict: oneOf(VERDICT, o.verdict),
     confidence: oneOf(CONFIDENCE, o.confidence) ?? (kind === "root_cause" && !streaming ? "unverified" : undefined),
+    novelty: oneOf(NOVELTY, o.novelty),
     title: str(o.title),
     answer: str(o.answer),
     explanation: items,
-    unknown: str(o.unknown),
-    action: str(o.action),
+    ...(str(o.trend) && { trend: str(o.trend) }),
+    unknown: said(o.unknown),
+    action: said(o.action),
   };
-  return data.title || data.answer || items.length ? data : null;
+  const cause = o.cause as { maybe?: { statement?: unknown; check?: unknown } } | undefined;
+  if (str(cause?.maybe?.statement)) data.cause = { maybe: { statement: str(cause?.maybe?.statement), check: str(cause?.maybe?.check) } };
+  return data.title || data.answer || items.length || data.cause ? data : null;
 }
 
-export interface LiveCard {
-  card: CardData;
-  revising: boolean;
-}
-
-/** The card to show: the latest report_finding part with content. While the run goes, a card sent back stays until the next one has content; after it, the last recorded card wins, and a card that never passed shows as unverified. */
-export function latestCard(parts: ReadonlyArray<CardPart>, isAnimating: boolean): LiveCard | null {
+/** The card to show. Nothing shows while a card is written or checked, so a card appears once and never changes: the first one a check accepted. After interruption, only individually verified observations can survive a rejected draft. */
+export function latestCard(parts: ReadonlyArray<CardPart>, isAnimating: boolean): CardData | null {
   let failed: CardData | null = null;
   for (let i = parts.length - 1; i >= 0; i--) {
     const p = parts[i];
-    if (p.type !== "tool-report_finding") continue;
-    const card = partialFinding(p.input, p.state === "input-streaming");
+    if (p.type !== "tool-report_finding" || p.state !== "output-available" && p.state !== "output-error") continue;
+    const card = partialFinding(p.input, false);
     if (!card) continue;
-    const rejected = cardRejected(p.output) || p.state === "output-error";
-    if (isAnimating || !rejected) return { card: cardUnchecked(p.output) ? asUnverified(card) : card, revising: isAnimating && rejected };
-    failed ??= asUnverified(card);
+    const interrupted = !isAnimating && i === parts.length - 1 && cardRejected(p.output) &&
+      (p.output as { withheld?: boolean } | undefined)?.withheld;
+    if ((!cardRejected(p.output) || interrupted) && p.state === "output-available") {
+      const checked = cardUnchecked(p.output) ? asUnverified(card) : card;
+      // Code writes the cause line and drops a suspicion its own test refuted.
+      const visible = withCheck(checked, p.output);
+      const audit = p.output as { withheld?: boolean; reviewedGap?: unknown; causeUnverified?: boolean; proof?: unknown; baselineMissing?: boolean } | undefined;
+      if (audit?.withheld) {
+        visible.incomplete = true;
+        visible.action = "";
+        if (audit.baselineMissing === true) visible.baselineMissing = true;
+        if (visible.unknown !== audit.reviewedGap)
+          visible.unknown = audit.causeUnverified ? "The cause remains unverified." : "";
+      }
+      if (Array.isArray(audit?.proof)) {
+        // A saved legacy answer can identify a specific call even if a title was reused.
+        visible.citedCalls = new Set(audit.proof.flatMap(cell => typeof cell?.call === "string" ? [cell.call] : []));
+      }
+      return visible;
+    }
+    failed ??= { ...withCheck(asUnverified(card), { withheld: true }), incomplete: true, unknown: "", action: "" };
   }
-  return failed && { card: failed, revising: false };
+  return isAnimating ? null : failed;
 }
 
 const succeeded = (p: { state?: string; output?: unknown }) => p.state === "output-available" && !hasErrorOutput(p.output);
 
-/** For each source, the last part of the turn whose input title matches it, ignoring case; a successful one before a failed one. */
-export function matchSources<T extends { input?: unknown; state?: string; output?: unknown }>(sources: string[], parts: ReadonlyArray<T>): (T | undefined)[] {
+/** Resolve citations by title. Ambiguous successful reads stay in the activity list. */
+export function matchSources<T extends { input?: unknown; state?: string; output?: unknown; toolCallId?: string }>(sources: string[], parts: ReadonlyArray<T>, cited?: Set<string>): (T | undefined)[] {
   return sources.map((s) => {
     const titled = parts.filter((p) => str((p.input as { title?: unknown } | undefined)?.title).toLowerCase() === s.toLowerCase());
-    return titled.findLast(succeeded) ?? titled.at(-1);
+    if (cited) {
+      const verified = titled.filter(p => p.toolCallId && cited.has(p.toolCallId) && succeeded(p));
+      return verified.length === 1 ? verified[0] : undefined;
+    }
+    const matches = titled.filter(succeeded);
+    if (matches.length > 1) return;
+    return matches[0] ?? titled.at(-1);
   });
+}
+
+const MAX_CHARTS = 3;
+
+/** The standard card draws the queries its facts cite that show best as a picture: a series over time or a breakdown, never a single row of figures or a comparison pivot. Series come first. */
+export function chartSources(card: Pick<CardData, "explanation" | "incomplete" | "citedCalls" | "trend">, rowsOf: (source: string) => Record<string, unknown>[] | undefined): string[] {
+  if (card.incomplete && !card.citedCalls?.size) return [];
+  const unique = (list: string[]) => {
+    const seen = new Set<string>();
+    return list.map((s) => s.trim()).filter((s) => s && !seen.has(s.toLowerCase()) && seen.add(s.toLowerCase()));
+  };
+  const facts = card.explanation.map(e => e.source);
+  const sources = unique(card.trend ? [card.trend, ...facts] : facts);
+  const drawable = sources.flatMap(source => {
+    const rows = rowsOf(source);
+    if (!rows || rows.length < 2 || containsAdvice(rows) || protectedText(JSON.stringify(rows))) return [];
+    const series = typeof rows[0].beginTimeSeconds === "number";
+    if (!series && "comparison" in rows[0]) return [];
+    if (!facts.includes(source) && !series) return [];
+    const end = series ? rows.reduce((max, row) => Math.max(max, Number(row.beginTimeSeconds) || 0), 0) : -Infinity;
+    return [{ source, end: series && source === card.trend ? Infinity : end }];
+  });
+  // Prefer the selected timeline, then the newest series and cited breakdowns.
+  return drawable.sort((a, b) => b.end - a.end).slice(0, MAX_CHARTS).map(d => d.source);
 }

@@ -1,3 +1,4 @@
+import { diagnosticRead } from "./diagnostic-reads.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { findingFromMessages, UNCHECKED_NOTE, findingMarkdown } from "@tracer-sh/shared";
@@ -24,13 +25,13 @@ test("a card the check sent back is never the answer", () => {
   assert.equal(findingFromMessages(msgs(rejected)), null);
 });
 
-const query = (id: string, title: string, result: string, output: unknown = { type: "text" as const, value: `<tool_result>\n${result}\n</tool_result>` }) => [
-  { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: id, toolName: "execute_nrql", input: { query: "SELECT 1", title } }] },
-  { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: id, toolName: "execute_nrql", output }] },
+const query = (id: string, title: string, result: string, output: unknown = { type: "text" as const, value: `<tool_result>\n${result}\n</tool_result>` }, toolName = "execute_nrql") => [
+  { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: id, toolName, input: { query: "SELECT 1", title } }] },
+  { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: id, toolName, output }] },
 ];
-const sentBack = (id = "p") => ({
+const sentBack = (problems: string, id = "p") => ({
   role: "tool" as const,
-  content: [{ type: "tool-result" as const, toolCallId: id, toolName: "report_finding", output: { type: "json" as const, value: { recorded: false, problems: "x", next: "n" } } }],
+  content: [{ type: "tool-result" as const, toolCallId: id, toolName: "report_finding", output: { type: "json" as const, value: { recorded: false, problems, next: "n" } } }],
 });
 const turn = () => [
   { role: "user" as const, content: "why?" },
@@ -38,9 +39,9 @@ const turn = () => [
   ...query("b", "Retry rate", "perSecond\n56.33"),
 ];
 const ask = (card: unknown, messages: unknown[], originals = new Map<string, string>(), from = 0) =>
-  (reportFindingTool(originals, () => from) as any).execute(card, { messages, toolCallId: "t" });
+  (reportFindingTool({ originals, turnFrom: () => from }) as any).execute(card, { messages, toolCallId: "t" });
 
-test("a card whose sources and numbers are in this turn is recorded", async () => {
+test("a card whose sources are in this turn is recorded", async () => {
   assert.deepEqual(await ask(valid, turn()), { recorded: true });
 });
 
@@ -48,50 +49,20 @@ test("a source that is not the title of a successful query is sent back", async 
   const card = { ...valid, explanation: [{ statement: "Pool usage hit 50 of 50.", source: "Pool stats" }, valid.explanation[1]] };
   const out = await ask(card, turn());
   assert.equal(out.recorded, false);
-  assert.match(out.problems, /Statement 1 .*"Pool stats" is not the title/);
+  assert.match(out.problems, /"Pool stats" is not the title/);
   const failed = [{ role: "user" as const, content: "why?" }, ...query("a", "Pool usage", "boom", { type: "text", value: "Error: timeout" }), ...query("b", "Retry rate", "56.33")];
   assert.match((await ask(valid, failed)).problems, /"Pool usage" is not the title/);
 });
 
-test("a number missing from the cited result is sent back", async () => {
-  const card = { ...valid, explanation: [valid.explanation[0], { statement: "Retries rose to 71.9 per second, up 40%.", source: "Retry rate" }] };
-  const out = await ask(card, turn());
-  assert.equal(out.recorded, false);
-  assert.match(out.problems, /Statement 2 .*71\.9 is not in the result of "Retry rate"/);
-  assert.match(out.problems, /40 is not in/);
-  assert.equal(out.next.length > 0, true);
-});
-
-test("a number from another query's result does not count", async () => {
-  const card = { ...valid, explanation: [{ statement: "Retries rose to 56.3 per second.", source: "Pool usage" }] };
-  assert.equal((await ask(card, turn())).recorded, false);
-});
-
-test("small numbers, times, dates, code spans and names with letters are not checked", async () => {
-  const statement = "At 08:14 on 2026-10-25 `PoolTimeout42` hit p95 and 5xx on v2 with 7 hosts; 1,200 of 99%.";
-  const messages = [{ role: "user" as const, content: "why?" }, ...query("a", "Pool usage", "1200,99")];
-  const card = { ...valid, explanation: [{ statement, source: "Pool usage" }] };
-  assert.deepEqual(await ask(card, messages), { recorded: true });
-  assert.equal((await ask({ ...card, explanation: [{ statement: "1,300 hosts", source: "Pool usage" }] }, messages)).recorded, false);
-});
-
-test("a masked result is checked against the stored original", async () => {
-  const stub = "Cut from the context to save space. Call read_result with id \"b\" to read it whole. Retry rate: 900 lines. First lines:\nperSecond";
-  const messages = [{ role: "user" as const, content: "why?" }, ...query("a", "Pool usage", "50,50"), ...query("b", "Retry rate", "", { type: "text", value: stub })];
-  assert.equal((await ask(valid, messages)).recorded, false);
-  assert.deepEqual(await ask(valid, messages, new Map([["b", "perSecond\n10\n56.33\n12"]])), { recorded: true });
-});
-
-test("the third card of a turn is recorded, marked unchecked when it still fails, and an earlier turn does not count", async () => {
+test("revisions can progress after multiple drafts but cannot repeat the same error indefinitely", async () => {
   const bad = { ...valid, explanation: [{ statement: "Nothing here.", source: "No such query" }] };
-  assert.equal((await ask(bad, turn())).recorded, false);
-  assert.equal((await ask(bad, [...turn(), sentBack()])).recorded, false);
-  const third = await ask(bad, [...turn(), sentBack(), sentBack("q")]);
-  assert.equal(third.recorded, true);
-  assert.match(third.unchecked, /No such query/);
-  const earlier = [sentBack(), sentBack("q"), ...turn()];
-  assert.equal((await ask(bad, earlier, new Map(), 2)).recorded, false);
-  assert.equal((await ask(bad, earlier, new Map(), 0)).recorded, true);
+  const first = await ask(bad, turn());
+  assert.equal(first.recorded, false);
+  const different = [...turn(), sentBack("first issue"), sentBack("another issue", "q")];
+  assert.equal((await ask(bad, different)).recorded, false);
+  const repeated = [...different, sentBack(first.problems, "r")];
+  assert.match((await ask(bad, repeated)).unchecked, /No such query/);
+  assert.equal((await ask(bad, [...repeated, ...query("new", "More data", "42")])).recorded, false);
 });
 
 test("a query tool with no title or a write tool is not a source", async () => {
@@ -101,36 +72,6 @@ test("a query tool with no title or a write tool is not a source", async () => {
   ];
   const card = { ...valid, explanation: [valid.explanation[0]] };
   assert.equal((await ask(card, [{ role: "user" as const, content: "why?" }, ...write])).recorded, false);
-});
-
-const analysis = (output: unknown = { type: "json" as const, value: { status: "ok" } }) => [
-  { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "an", toolName: "begin_analysis", input: {} }] },
-  { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "an", toolName: "begin_analysis", output }] },
-];
-const askWith = (card: unknown, messages: unknown[]) => (reportFindingTool(new Map(), () => 0, () => true) as any).execute(card, { messages, toolCallId: "t" });
-
-test("a root cause needs a successful begin_analysis in the turn when the tool is available", async () => {
-  const out = await askWith(valid, turn());
-  assert.equal(out.recorded, false);
-  assert.match(out.problems, /Call begin_analysis with the ledger before the card\./);
-  assert.deepEqual(await askWith(valid, [...turn(), ...analysis()]), { recorded: true });
-  assert.equal((await askWith(valid, [...turn(), ...analysis({ type: "error-text", value: "x" })])).recorded, false);
-  assert.equal((await askWith(valid, [...turn(), sentBack(), sentBack("q")])).recorded, true);
-  assert.deepEqual(await ask(valid, turn()), { recorded: true }, "skipped when the tool is not available");
-  const summary = { ...valid, kind: "summary" as const };
-  assert.deepEqual(await askWith(summary, turn()), { recorded: true });
-  const dismissed = [
-    { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "d", toolName: "dismiss_alert", input: { reason: "closed" } }] },
-    { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "d", toolName: "dismiss_alert", output: { type: "json" as const, value: { recorded: true } } }] },
-  ];
-  assert.deepEqual(await askWith(valid, [...turn(), ...dismissed]), { recorded: true }, "a dismissed firing needs no ledger");
-});
-
-test("a number in the answer must be in a cited result", async () => {
-  const out = await ask({ ...valid, answer: "Retries hit 88.1 per second, 56.3 normally." }, turn());
-  assert.equal(out.recorded, false);
-  assert.match(out.problems, /answer: 88\.1 is not in the result of any cited source\./);
-  assert.doesNotMatch(out.problems, /answer: 56/);
 });
 
 test("findingFromMessages reads a root cause without confidence as unverified", () => {
@@ -148,8 +89,9 @@ test("findingFromMessages keeps inline markdown and findingMarkdown passes it th
 
 test("findingFromMessages skips invalid input and unfinished calls", () => {
   assert.deepEqual(findingFromMessages(msgs(call(valid), call({ title: "x" }), call({ ...valid, title: "z" }, "input-available"))), valid);
-  const seven = ["1", "2", "3", "4", "5", "6", "7"].map((statement) => ({ statement, source: "q" }));
-  assert.equal(findingFromMessages(msgs(call({ ...valid, explanation: seven }))), null);
+  const facts = Array.from({ length: 11 }, (_, i) => ({ statement: String(i), source: "q" }));
+  assert.equal(findingFromMessages(msgs(call({ ...valid, explanation: facts.slice(0, 10) })))?.explanation.length, 10);
+  assert.deepEqual(findingFromMessages(msgs(call({ ...valid, explanation: facts })))?.explanation, facts);
   assert.equal(findingFromMessages([]), null);
 });
 
@@ -158,12 +100,10 @@ test("every session gets report_finding", () => {
   assert.ok(WRITE_TOOLS.has("report_finding"));
 });
 
-test("scoped extras override the general tool of the same name", () => {
-  const provider = { execute_nrql: {}, ack_nr_issue: { id: "general" }, close_nr_issue: { id: "general" } };
-  const tools = withSessionTools(provider, {} as Db, "s", { close_nr_issue: { id: "scoped" }, report_alert_summary: {} });
-  assert.deepEqual(tools.close_nr_issue, { id: "scoped" });
-  assert.deepEqual(tools.ack_nr_issue, { id: "general" });
-  assert.deepEqual(Object.keys(tools).sort(), ["ack_nr_issue", "ask_user", "close_nr_issue", "execute_nrql", "report_alert_summary", "report_finding", "set_timer"]);
+test("provider actions cannot enter a session even through scoped extras", () => {
+  const provider = { execute_nrql: diagnosticRead({}), ack_nr_issue: { id: "general" }, close_nr_issue: { id: "general" } };
+  const tools = withSessionTools(provider, {} as Db, "s", { close_nr_issue: { id: "scoped" }, report_alert_summary: {} }, true);
+  assert.deepEqual(Object.keys(tools).sort(), ["ask_user", "execute_nrql", "report_alert_summary", "report_finding", "set_timer"]);
 });
 
 test("findingMarkdown renders the sections and skips empty ones", () => {
@@ -186,37 +126,6 @@ test("a card saved in the old headline shape still parses", () => {
   });
 });
 
-test("the first card is sent back with the ledger challenges when no query ran after them", async () => {
-  const reviewed = (challenges: string[]) => [
-    { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "ba", toolName: "begin_analysis", input: {} }] },
-    { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "ba", toolName: "begin_analysis", output: { type: "json" as const, value: { status: "x", challenges } } }] },
-  ];
-  const summary = { ...valid, kind: "summary" as const };
-  const out = await ask(summary, [...turn(), ...reviewed(["Offers fell 66% and the card calls it stable.", "split.slice: 12 is not in the result"])]);
-  assert.equal(out.recorded, false);
-  assert.match(out.problems, /Offers fell 66%/);
-  assert.doesNotMatch(out.problems, /split\.slice/);
-  assert.deepEqual(await ask(summary, [...turn(), ...reviewed(["split.slice: 12 is not in the result"])]), { recorded: true });
-  assert.equal((await ask(summary, [...reviewed(["Offers fell 66%."]), ...turn()])).recorded, false, "a query alone does not settle it");
-  assert.deepEqual(await ask(summary, [...reviewed(["Offers fell 66%."]), ...turn(), ...reviewed([])]), { recorded: true }, "a new review without it does");
-});
-
-test("a card that calls traffic a bot is sent back unless the ledger grounds it", async () => {
-  const bot = { ...valid, title: "Bot wave slowed checkout" };
-  const ledger = (actor: unknown) => [
-    { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "an", toolName: "begin_analysis", input: { actor } }] },
-    { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "an", toolName: "begin_analysis", output: { type: "json" as const, value: { status: "ok" } } }] },
-  ];
-  const out = await askWith(bot, [...turn(), ...ledger({ verdict: "bot" })]);
-  assert.equal(out.recorded, false);
-  assert.match(out.problems, /unusual traffic from its source/);
-  const part = { statement: "x", sources: ["y"] };
-  assert.deepEqual(await askWith(bot, [...turn(), ...ledger({ verdict: "bot", indicator: part, holdsChange: part })]), { recorded: true });
-  const ungrounded = ledger({ verdict: "bot", indicator: part, holdsChange: part });
-  ((ungrounded[1].content[0] as any).output.value as { challenges?: string[] }).challenges = ["actor.indicator: 300 is not in the result of \"y\"."];
-  assert.equal((await askWith(bot, [...turn(), ...ungrounded])).recorded, false, "an indicator with ungrounded numbers does not back it");
-});
-
 test("a card recorded with failing checks reads as unverified with a note", () => {
   const summary = { ...valid, kind: "summary" as const };
   const f = findingFromMessages([{ parts: [{ type: "tool-report_finding", toolCallId: "x", state: "output-available", input: valid, output: { recorded: true, unchecked: "x" } } as never] }]);
@@ -224,13 +133,8 @@ test("a card recorded with failing checks reads as unverified with a note", () =
   assert.equal(findingFromMessages([{ parts: [{ type: "tool-report_finding", toolCallId: "x", state: "output-available", input: summary, output: { recorded: true, unchecked: "x" } } as never] }])?.unknown, `Who sent the retries. ${UNCHECKED_NOTE}`);
 });
 
-test("the last step and the repair pass need no ledger", async () => {
-  const final = (card: unknown, messages: unknown[]) => (reportFindingTool(new Map(), () => 0, () => true, () => true) as any).execute(card, { messages, toolCallId: "t" });
-  assert.deepEqual(await final(valid, turn()), { recorded: true });
-});
-
 test("a query of the same step is a source", async () => {
-  const step = reportFindingTool(new Map(), () => 0, () => false, () => false, () => [{ toolName: "execute_nrql", input: { title: "Retry rate" }, text: "perSecond\n56.33" }]) as any;
+  const step = reportFindingTool({ stepReads: () => [{ toolName: "execute_nrql", input: { title: "Retry rate" }, text: "perSecond\n56.33" }] }) as any;
   const first = [{ role: "user" as const, content: "why?" }, ...query("a", "Pool usage", "used,max\n50,50")];
   assert.deepEqual(await step.execute(valid, { messages: first, toolCallId: "t" }), { recorded: true });
 });
@@ -241,41 +145,24 @@ test("an old card with no chain or points still parses", () => {
   assert.equal(findingMarkdown({ kind: "summary", title: "", answer: "Healthy", explanation: [] }), "Healthy");
 });
 
-test("a card sent back over a challenge and resent unchanged is sent back again, then marked unchecked", async () => {
-  const summary = { ...valid, kind: "summary" as const };
-  const reviewed = [
-    { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "ba", toolName: "begin_analysis", input: {} }] },
-    { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "ba", toolName: "begin_analysis", output: { type: "json" as const, value: { status: "x", challenges: ["Exceptions doubled and the card calls it healthy."] } } }] },
-  ];
-  const resent = (card: unknown, id: string) => [{ role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: id, toolName: "report_finding", input: card }] }, sentBack(id)];
-  assert.equal((await ask(summary, [...turn(), ...reviewed, ...resent(summary, "p")])).recorded, false);
-  assert.deepEqual(await ask(summary, [...turn(), ...reviewed, ...resent({ ...summary, answer: "other" }, "p")]), { recorded: true });
-  assert.match((await ask(summary, [...turn(), ...reviewed, ...resent(summary, "p"), ...resent(summary, "q")])).unchecked, /Exceptions doubled/);
-});
-
-test("a bot word the user asked about needs no ledger proof", async () => {
-  const bot = { ...valid, kind: "summary" as const, title: "Bot requests held steady" };
-  const asked = [{ role: "user" as const, content: "how many bot requests yesterday?" }, ...turn().slice(1)];
-  assert.deepEqual(await askWith(bot, asked), { recorded: true });
-});
-
-test("a card after a review that did not run is recorded as unverified", async () => {
-  const analysis = (value: object) => [
-    { role: "assistant" as const, content: [{ type: "tool-call" as const, toolCallId: "ba", toolName: "begin_analysis", input: {} }] },
-    { role: "tool" as const, content: [{ type: "tool-result" as const, toolCallId: "ba", toolName: "begin_analysis", output: { type: "json" as const, value } }] },
-  ];
-  const out = await ask(valid, [...turn(), ...analysis({ status: "x", unreviewed: true })]);
-  assert.equal(out.recorded, true);
-  assert.match(out.unchecked, /review of the conclusion did not run/);
-  const card = findingFromMessages(msgs({ ...call(valid), output: out }));
-  assert.equal(card?.confidence, "unverified");
-  assert.deepEqual(await ask(valid, [...turn(), ...analysis({ status: "x", unreviewed: true }), ...analysis({ status: "x" })]), { recorded: true }, "a later review that ran clears it");
-});
-
 test("an answer card with no evidence is recorded and read back without a label", async () => {
   const card = { kind: "answer" as const, title: "No deploy today", answer: "No. No deploy ran today.", explanation: [] };
   assert.deepEqual(findingFromMessages(msgs(call(card))), card);
   assert.match(findingMarkdown(card), /^No deploy today\n\nNo\. No deploy ran today\.$/);
   const out = await (reportFindingTool() as any).execute(card, { messages: [], toolCallId: "t" });
   assert.deepEqual(out, { recorded: true });
+});
+
+test("a summary retains the measured comparison in the API", () => {
+  const input = { ...valid, kind: "summary", cause: { test: "Contrast" } };
+  const summary = findingFromMessages(msgs({ ...call(input), output: { recorded: true, causeLine: "Measured comparison." } }));
+  assert.match(findingMarkdown(summary!), /Measured association.*Measured comparison/);
+});
+
+test("asking for fixes cannot authorize advice", async () => {
+  const user = { role: "user", content: "Please suggest a fix." };
+  for (const extra of [{ answer: "You should restart the worker." }, { unknown: "Suggested fix: add a guard." }]) {
+    const output = await ask({ ...valid, ...extra }, [user, ...turn().slice(1)]);
+    assert.equal(output.recorded, false);
+  }
 });

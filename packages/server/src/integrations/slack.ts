@@ -1,3 +1,4 @@
+import { redactSecrets } from "@tracer-sh/shared";
 import type { Db } from "../db/driver.js";
 import { fetchText } from "../lib/fetch-retry.js";
 import { formatLocalTime } from "../lib/current-context.js";
@@ -54,30 +55,11 @@ export async function postSlack(webhookUrl: string, payload: SlackPayload): Prom
   }
 }
 
-const SECRET_KEY = /(password|passwd|secret|token|api[_-]?key)(["']?\s*[:=]\s*)(?:"([^"\s]+)"|'([^'\s]+)'|([^\s"'&|<>,;)}]+))/gi;
-// A short value, a number or a plain word after the key is prose ("token = 401", "token=missing"), not a secret.
-const secretValue = (v: string) => v.length >= 8 && /[a-z]/i.test(v) && !/^[a-z-]+$/i.test(v);
-
 const escape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 // Slack is outside Tracer's access controls and a post must not point anywhere: ids, links and step citations are removed, and personal data is masked.
 export function redact(text: string): string {
-  return text
-    // Secrets first: a later rule can cut one into parts that no longer match. Each key shape has a boundary and a minimum length, so prose such as "risk-based" stays.
-    .replace(/\beyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]*/g, "[secret]")
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, "[secret]")
-    .replace(/\bNR[A-Z]{2}-[A-Za-z0-9]{20,}/g, "[secret]")
-    .replace(/\bxox[a-z]-[A-Za-z0-9-]{10,}/g, "[secret]")
-    .replace(/\bA[KS]IA[A-Z0-9]{16}\b/g, "[secret]")
-    .replace(/\b(?:gh[pousr]|github_pat)_\w{20,}/g, "[secret]")
-    .replace(/\bAIza[\w-]{30,}/g, "[secret]")
-    // "Bearer" as the scheme has a capital and a token-shaped value; "the bearer authentication-middleware check" is prose.
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g, "Bearer [secret]")
-    .replace(/\b(Authorization["']?\s*[:=]\s*["']?Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1[secret]")
-    .replace(SECRET_KEY, (all, key: string, sep: string, double?: string, single?: string, bare?: string) => {
-      const quote = double !== undefined ? '"' : single !== undefined ? "'" : "";
-      return secretValue(double ?? single ?? bare ?? "") ? `${key}${sep}${quote}[secret]${quote}` : all;
-    })
+  return redactSecrets(text)
     .replace(/<https?:\/\/[^|>\s]*\|([^>]*)>/gi, "$1")
     .replace(/<https?:\/\/[^>\s]*>/gi, "")
     .replace(/https?:\/\/\S+/gi, "")

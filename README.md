@@ -13,7 +13,7 @@ It uses your own API keys. There is no Tracer server, no account and no telemetr
 
 ## What it does
 
-- **Investigates in chat.** Describe the problem. The agent writes and runs New Relic, PostHog and Google Cloud queries and answers with charts and tables. An investigation ends with a summary card that names the root cause and its evidence. Every query it used stays one click away.
+- **Investigates in chat.** Describe the problem. The agent writes and runs New Relic, PostHog and Google Cloud queries and answers with charts and tables. The answer card shows supported findings, their evidence and any remaining uncertainty. Tracer answers diagnostic questions without proposing fixes.
 - **Watches for you.** Tell it what to watch. A monitor checks on a schedule, starts an investigation when it fires, and posts the finding to Slack.
 - **Goes with you.** The iPhone app runs the full agent on the phone. One QR scan syncs it with your computer.
 - **Takes any evidence.** Paste or drop screenshots, logs, code or PDFs into the chat.
@@ -46,7 +46,7 @@ Tracer updates only when you click the version in the sidebar and select **Updat
 - **Create in chat.** For example: *"Alert me when checkout errors go above 20 in 5 minutes."* The agent tests the query, then saves it.
 - **Investigates on its own.** A firing starts a normal investigation. Its result shows in the sidebar under **Alerts**.
 - **Skips repeats.** With `FACET`, a group that was investigated in the last 24 hours is marked as a repeat and linked to that session.
-- **Posts to Slack.** Add an incoming webhook in **Settings > Integrations**. Tracer posts the severity, the root cause with its confidence label and what it did to the New Relic issue, and tags the people you set.
+- **Posts to Slack.** Add an incoming webhook in **Settings > Integrations**. Tracer sends the monitor finding and tags the people you set. Investigations have read-only provider access.
 - **Never misses a window.** Checks run on round clock times over back-to-back windows, so no event counts twice.
 
 ## iPhone app
@@ -97,7 +97,16 @@ tracer-sh analyze "Why did checkout error rate spike after 14:00 UTC?"
 |---|---|
 | `--session <id>` | Continue an earlier investigation with its full context |
 | `--provider <name>` | Use one provider only (`newrelic`, `gcp`, `posthog`) |
+| `--mode direct` | Run NRQL or HogQL without a model and print the result rows. Default is `investigate` |
 | `--json` | Print the full result: session id, queries and token usage |
+
+In `investigate` mode, Tracer plans queries and writes an answer. In `direct` mode, it executes a New Relic or PostHog query without a model or session. The CLI prints the connector's result rows as JSON. Use `--json` to include the response envelope. Specify `--provider` when multiple providers are connected. Google Cloud supports investigations only.
+
+```bash
+tracer-sh analyze "SELECT count(*) FROM Transaction SINCE 1 hour ago" --mode direct --provider newrelic
+```
+
+The HTTP API takes the same field: `POST /api/v1/analyze` with `{ "message": "<query>", "mode": "direct", "provider": "newrelic" }`.
 
 To let Claude Code or Cursor use Tracer, install the Tracer skill from **Settings > Integrations**.
 
@@ -107,7 +116,6 @@ To let Claude Code or Cursor use Tracer, install the Tracer skill from **Setting
 |---|---|
 | **Data** | New Relic (NRQL), PostHog (HogQL), Google Cloud (Logs, Traces, Metrics, Errors) |
 | **LLM** | Anthropic (Claude), Google (Gemini through AI Studio or Vertex AI) |
-| **Jira** | The agent reads issues and comments. It posts a comment only when you ask. |
 | **Slack** | Monitor findings go to one channel through an incoming webhook. |
 
 Each data source setup tests the connection and explains how to create a read-only key.
@@ -152,6 +160,9 @@ rm -rf ~/.tracer   # settings, sessions and the database key
 
 [Open an issue](https://github.com/sholub-dev/tracer/issues) for bugs and ideas.
 For code, fork the repo and open a pull request against `master`.
+
+Use fictional services such as `demo-catalog` and synthetic data in tests, evaluations and screenshots.
+Keep real queries, incident details and evaluation output outside the repository.
 
 ## License
 

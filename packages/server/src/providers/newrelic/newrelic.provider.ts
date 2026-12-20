@@ -35,7 +35,11 @@ export class NewRelicProvider extends BaseProvider {
     return (await this.executeNrql(query)).rows;
   }
 
-  /** Rows plus the window and messages New Relic reports. `futureRemoved` counts rows dropped for starting after now. */
+  alertConditions(name: string, signal?: AbortSignal) {
+    return this.client.alertConditions(name, signal);
+  }
+
+  /** Rows, measurement window and messages, excluding future buckets. */
   async executeNrql(query: string, signal?: AbortSignal): Promise<NrqlOutcome> {
     const response = await this.client.query(query, { signal });
     const { results, metadata } = response.data?.actor.account.nrql ?? { results: [] };
@@ -56,14 +60,6 @@ export class NewRelicProvider extends BaseProvider {
 
   aiIssuesPage(filter: AiIssuesFilter, startMs: number, endMs: number): Promise<{ issues: AiIssue[]; truncated: boolean }> {
     return this.client.aiIssuesPage(filter, startMs, endMs);
-  }
-
-  ackIssue(issueId: string): Promise<{ ok: true } | { error: string }> {
-    return this.client.ackIssue(issueId);
-  }
-
-  resolveIssue(issueId: string): Promise<{ ok: true } | { error: string }> {
-    return this.client.resolveIssue(issueId);
   }
 
   getChatTools(options: ChatToolOptions): ProviderToolKit {

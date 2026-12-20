@@ -60,8 +60,8 @@ export async function buildRunOptions(context: Context, spec: RunSpec): Promise<
     // Slack and the triage read the card, so only a monitor run has to end with one.
     requireFinding: monitor,
     collectTools: async () => {
-      // A firing, its re-run and a wake-up read alert data with nobody watching, so they get no write tool beyond the ones the firing supplies. A person's own turn keeps every tool.
-      const collected = await collectChatTools(context.providers, context.db, sessionId, mode, scopedProvider, monitor && (!interactive || !!onComplete));
+      // Provider access is read-only for both interactive and scheduled investigations.
+      const collected = await collectChatTools(context.providers, context.db, sessionId, mode, scopedProvider);
       const afterComplete: typeof collected.afterComplete = onComplete
         ? (params) => { collected.afterComplete?.(params); onComplete({}); }
         : collected.afterComplete;
@@ -69,7 +69,7 @@ export async function buildRunOptions(context: Context, spec: RunSpec): Promise<
       const readPast = await pastSessionToolFor(context.db, sessionId);
       return {
         ...collected,
-        tools: withSessionTools(collected.tools, context.db, sessionId, { ...(readPast ? { read_past_session: readPast } : {}), ...rerun?.tools, ...extras }),
+        tools: withSessionTools(collected.tools, context.db, sessionId, { ...(readPast ? { read_past_session: readPast } : {}), ...rerun?.tools, ...extras }, monitor && (!interactive || !!onComplete), !!interactive),
         afterComplete,
       };
     },

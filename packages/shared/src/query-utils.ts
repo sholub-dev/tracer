@@ -60,6 +60,13 @@ function namesPointInTime(key: string): boolean {
   );
 }
 
+/** Recognize provider timestamps consistently in the model preview and citation checks. */
+export function timestampMillis(key: string, value: unknown) {
+  if (typeof value !== "number" || !namesPointInTime(key)) return;
+  if (value > 1_000_000_000_000 && value < 3_000_000_000_000) return value;
+  if (value > 1_000_000_000 && value < 3_000_000_000) return value * 1000;
+}
+
 /** Convert unix timestamps in query results to human-readable strings so the model doesn't hallucinate dates. */
 export function formatTimestamps(results: unknown, timeZone?: string): unknown {
   if (!Array.isArray(results)) return results;
@@ -67,11 +74,8 @@ export function formatTimestamps(results: unknown, timeZone?: string): unknown {
     if (typeof row !== "object" || row === null) return row;
     const out: Record<string, unknown> = { ...(row as Record<string, unknown>) };
     for (const [key, val] of Object.entries(out)) {
-      if (typeof val === "number" && namesPointInTime(key)) {
-        // Microsecond and nanosecond values are not milliseconds: they would show a far-future date, or throw past the Date range.
-        if (val > 1_000_000_000_000 && val < 3_000_000_000_000) out[key] = formatTs(val, timeZone);
-        else if (val > 1_000_000_000 && val < 3_000_000_000) out[key] = formatTs(val * 1000, timeZone);
-      }
+      const ms = timestampMillis(key, val);
+      if (ms !== undefined) out[key] = formatTs(ms, timeZone);
     }
     return out;
   });

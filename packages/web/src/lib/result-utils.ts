@@ -26,6 +26,35 @@ export function isPercentileResult(value: unknown): boolean {
   return keys.length === 1 && !isNaN(Number(keys[0]));
 }
 
+/** Named New Relic percentile results can contain several ranks in one cell. */
+export function percentileLabel(key: string): string {
+  const match = /^percentile\.(.+?)\.(\d+(?:\.\d+)?)$/.exec(key);
+  if (!match) return key;
+  const metric = /^duration\s*\*\s*1000$/i.test(match[1]) ? "duration (ms)" : match[1];
+  return `P${match[2]} ${metric}`;
+}
+
+export function percentileColumns(rows: Record<string, unknown>[]) {
+  const columns = new Set(rows.flatMap(row => Object.keys(row).filter(k => k.startsWith("percentile."))));
+  if (!columns.size) return rows;
+  const names = new Set(rows.flatMap(row => Object.keys(row)));
+  for (const key of columns) {
+    // Never overwrite a returned field or discard mixed-shape values.
+    if (!rows.some(row => row[key] != null) || !rows.every(row => {
+      const cell = row[key];
+      if (cell == null) return true;
+      if (!isPlainObject(cell) || !Object.keys(cell).length) return false;
+      return Object.entries(cell).every(([rank, v]) => /^\d+(\.\d+)?$/.test(rank) && Number(rank) <= 100 &&
+        (v === null || Number.isFinite(v)) && !names.has(percentileLabel(key + "." + rank)));
+    })) columns.delete(key);
+  }
+  if (!columns.size) return rows;
+  return rows.map(row => Object.fromEntries(Object.entries(row).flatMap(([key, cell]) => {
+    if (!columns.has(key)) return [[key, cell]];
+    return Object.entries(cell ?? {}).map(([rank, value]) => [percentileLabel(key + "." + rank), value]);
+  })));
+}
+
 /** Coerce a NerdGraph cell to a chartable number. Unwraps percentile objects; returns null otherwise. */
 export function coerceNumeric(value: unknown): number | null {
   if (typeof value === "number") return Number.isFinite(value) ? value : null;
@@ -75,8 +104,10 @@ export function formatValue(value: unknown, key?: string): string {
     if (key && isUnixSec(key, value)) return formatTimestamp(value * 1000);
     if (Number.isInteger(value) || Math.abs(value) > 1000) return value.toLocaleString();
     const fixed = value.toFixed(2);
-    // Two decimals would turn a small non-zero value into 0.00.
-    return Number(fixed) === 0 && value !== 0 ? value.toLocaleString(undefined, { maximumSignificantDigits: 2 }) : fixed;
+    // Preserve distinctions between small rates and durations in comparison tables.
+    return Math.abs(value) < 1 && Number(fixed) !== value
+      ? value.toLocaleString(undefined, { maximumSignificantDigits: 4 })
+      : fixed;
   }
   if (Array.isArray(value)) {
     if (value.length <= 5) return value.map((v) => (v != null && typeof v === "object" ? JSON.stringify(v) : v)).join(", ");
@@ -89,7 +120,19 @@ export function formatValue(value: unknown, key?: string): string {
   return String(value);
 }
 
-export function buildColumns(rows: Record<string, unknown>[]): Column[] {
+/** The names a FACET clause gives its columns, as a person reads them: `FACET error.class, request.uri` gives "Error class" and "Request uri". */
+export function facetNames(query?: string): string[] {
+  const clause = query?.match(/\bFACET\s+([\s\S]*?)(?=\s+(?:LIMIT|SINCE|UNTIL|WHERE|COMPARE|TIMESERIES|ORDER)\b|$)/i)?.[1];
+  if (!clause) return [];
+  return clause.split(/,(?![^(]*\))/).map((part) => {
+    const alias = part.match(/\bAS\s+`?'?([^`']+)/i)?.[1];
+    const name = (alias ?? part).trim().replace(/^[\w]+\(([^)]*)\)$/, "$1").replace(/[`']/g, "").split(/[._]|(?<=[a-z])(?=[A-Z])/).join(" ").toLowerCase();
+    return name ? name[0].toUpperCase() + name.slice(1) : "";
+  });
+}
+
+export function buildColumns(rows: Record<string, unknown>[], query?: string): Column[] {
+  const names = facetNames(query);
   const columns: Column[] = [];
   const sample = rows[0];
   const facet = sample.facet;
@@ -106,7 +149,7 @@ export function buildColumns(rows: Record<string, unknown>[]): Column[] {
         if (namedKey) dupeKeys.add(namedKey);
         columns.push({
           key: `facet-${idx}`,
-          label: namedKey ? readableKey(namedKey) : `Group ${idx + 1}`,
+          label: namedKey ? readableKey(namedKey) : (names.length === facet.length && names[idx]) || `Group ${idx + 1}`,
           get: (row) => (row.facet as unknown[])[idx],
         });
       });
@@ -117,7 +160,7 @@ export function buildColumns(rows: Record<string, unknown>[]): Column[] {
       if (namedKey) dupeKeys.add(namedKey);
       columns.push({
         key: "facet",
-        label: namedKey ? readableKey(namedKey) : "Name",
+        label: namedKey ? readableKey(namedKey) : names[0] || "Name",
         get: (row) => row.facet,
       });
     }

@@ -26,7 +26,7 @@ function memoryDb(): Db {
       frequency_seconds INTEGER NOT NULL, enabled INTEGER NOT NULL, last_checked_at INTEGER, last_status TEXT NOT NULL, last_error TEXT,
       sort_order INTEGER, card_width INTEGER, alert_enabled INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     );
-    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL);
+    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
     CREATE TABLE monitor_triggers (id TEXT PRIMARY KEY, monitor_id TEXT, triggered_at INTEGER, window_start INTEGER NOT NULL, session_id TEXT, reported TEXT, device_id TEXT);
     CREATE TABLE alert_issues (
       issue_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, trigger_id TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -41,7 +41,7 @@ async function addSession(db: Db, id: string, createdAt = now()) {
   await db.insert(schema.chatSessions).values({ id, title: id, messages: "[]", status: "idle", createdAt, updatedAt: createdAt }).run();
 }
 
-function run(db: Db, sessionId: string, input: { minutes: number; message: string }) {
+function run(db: Db, sessionId: string, input: { minutes: number; message: string; checks?: number }) {
   return setTimerTool(db, sessionId).execute!(input, { toolCallId: "c", messages: [] } as never);
 }
 
@@ -60,14 +60,18 @@ test("set_timer keeps one timer per session, replaces it, and cancels with 0", a
   assert.deepEqual(await timers(db), []);
 });
 
-test("set_timer rejects out-of-range minutes and fire times over 24h after the session started", async () => {
+test("monitor limits do not prevent user-requested follow-ups in an old chat", async () => {
   const db = memoryDb();
   await addSession(db, "s1", now() - CONFIG.timerMaxAfterSessionSeconds + 600);
-  assert.ok("error" in (await run(db, "s1", { minutes: 0.5, message: "x" }) as object));
-  assert.ok("error" in (await run(db, "s1", { minutes: 61, message: "x" }) as object));
-  assert.ok("dueAt" in (await run(db, "s1", { minutes: 1, message: "x" }) as object));
-  assert.ok("error" in (await run(db, "s1", { minutes: 15, message: "x" }) as object));
-  assert.ok("dueAt" in (await run(db, "s1", { minutes: 5, message: "x" }) as object));
+  const monitor = (minutes: number) => setTimerTool(db, "s1", true).execute!({ minutes, message: "x" }, { toolCallId: "t", messages: [], context: {} });
+  for (const minutes of [0.5, 61, 15]) assert.ok("error" in (await monitor(minutes) as object));
+  assert.ok("dueAt" in (await monitor(1) as object));
+  await run(db, "s1", { minutes: 120, checks: 3, message: "old chat" });
+  assert.equal((await timers(db))[0].repeatSeconds, 7200);
+  await run(db, "s1", { minutes: 5, message: "just once" });
+  const [row] = await timers(db);
+  assert.equal(row.repeatSeconds, null);
+  assert.equal(row.lastAt, null);
 });
 
 test("fireDueTimers wakes a due session, pushes a busy one by 60s and leaves one not yet due", async () => {
@@ -108,7 +112,7 @@ test("set_timer keeps the whole message the agent wrote", async () => {
 });
 
 test("set_timer asks for an interval from how fast the value changes, not for frequent checks", () => {
-  const description = setTimerTool(memoryDb(), "s1").description as string;
+  const description = setTimerTool(memoryDb(), "s1", true).description as string;
   assert.doesNotMatch(description, /checking too often/);
   assert.match(description, /how fast the value changes and the impact/);
   assert.match(description, /resolved or handed to a person/);
@@ -119,5 +123,37 @@ test("set_timer refuses a message over 2000 characters and keeps the pending tim
   await addSession(db, "s1");
   await run(db, "s1", { minutes: 10, message: "x".repeat(2000) });
   assert.match(((await run(db, "s1", { minutes: 10, message: "x".repeat(2001) })) as { error: string }).error, /at most 2000 characters/);
+  assert.ok("error" in (await run(db, "s1", { minutes: 5, message: "You should restart the service." }) as object));
   assert.equal((await timers(db))[0].note.length, 2000);
+});
+
+
+test("a bounded chat request checks twice on the original cadence and stops", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 1, 2, 10) });
+  const db = memoryDb();
+  await addSession(db, "c");
+  const start = now();
+  const result = await run(db, "c", { minutes: 5, message: "Is checkout healthy", checks: 2 });
+  assert.equal((result as { checks: number }).checks, 2);
+  const context = { db, providers: CONNECTED, activeStreams: new Map() } as unknown as Context;
+  const started: StartSessionOptions[] = [];
+  const tick = async (seconds: number) => {
+    t.mock.timers.tick(seconds * 1000);
+    await fireDueTimers(context, async (_ctx, opts) => { started.push(opts); return { ok: true }; });
+  };
+  await tick(299);
+  assert.equal(started.length, 0);
+  await tick(7);
+  assert.equal(started.length, 1);
+  assert.match(started[0].message, /Is checkout healthy/);
+  assert.equal((await timers(db))[0].fireAt, start + 600);
+  // The first investigation is still finishing when the last check comes due.
+  context.activeStreams.set("c", {} as never);
+  await tick(295);
+  context.activeStreams.delete("c");
+  await tick(CONFIG.monitorTickIntervalMs / 1000);
+  await tick(300);
+  assert.equal(started.length, 2);
+  assert.deepEqual(started.map(s => s.referenceTime), [(start + 300) * 1000, (start + 600) * 1000]);
+  assert.deepEqual(await timers(db), []);
 });

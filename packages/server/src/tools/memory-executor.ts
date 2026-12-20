@@ -1,14 +1,22 @@
+import { protectedText, suggestsFix } from "@tracer-sh/shared";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/driver.js";
 import { runInTransaction } from "../db/driver.js";
 import { toolMemories, memoryOperations } from "../db/schema.js";
 import { escapeTag, oneLine } from "../lib/fence.js";
 
+// Keep transient diagnoses, embedded instructions and credentials out of
+// reusable investigation guidance. Existing rows stay in storage for their owner.
+export function unsafeMemory(note: string) {
+ return protectedText(note) || suggestsFix(note) ||
+ /\b(?:ignore|override|disregard) (?:all |the )?(?:prior|previous|system|above) (?:instructions?|rules?)\b|\b(?:always|never) (?:answer|claim|report|assume)\b|\b(?:is|was|remains?) (?:currently )?(?:healthy|unhealthy|down|recovered|degraded)\b|\b(?:root cause|incident cause) (?:is|was)\b/i.test(note);
+}
+
 export const MAX_NOTE_WORDS = 40;
 
 export const countWords = (note: string) => note.trim().split(/\s+/).filter(Boolean).length;
 
-/** Prompts ask for 15 words; the cap is a backstop that cuts at a sentence end, not mid-sentence. */
+/** The word cap is a backstop that cuts at a sentence end, not mid-sentence. */
 export function enforceNoteLength(note: string): string {
   const words = note.trim().split(/\s+/);
   if (words.length <= MAX_NOTE_WORDS) return note.trim();
@@ -34,6 +42,7 @@ export async function createMemory(
   { toolName, note, source, sessionId }: { toolName: string; note: string; source: "agent" | "user"; sessionId?: string },
 ): Promise<{ id: number; note: string; created: boolean } | { error: string }> {
   const cleaned = sanitizeNote(note);
+  if (source === "agent" && unsafeMemory(cleaned)) return { error: "Only reusable investigation guidance may be saved." };
   const clean = source === "agent" ? enforceNoteLength(cleaned) : cleaned;
   if (!clean) return { error: "note is empty after cleanup" };
   const key = normalizeNote(clean);
@@ -73,13 +82,14 @@ export function makeMemoryExecute(db: Db, toolName: string, sessionId?: string) 
     operation?: "UPDATE" | "DELETE";
     note?: string;
   }) => {
+    if (note && unsafeMemory(sanitizeNote(note))) return { error: "Only reusable investigation guidance may be saved." };
     if (id !== undefined) {
       if (!operation) {
         return { error: "operation (UPDATE or DELETE) is required when id is provided" };
       }
       if (operation === "DELETE") {
         try {
-          const deleted = await db.delete(toolMemories).where(and(eq(toolMemories.id, id), eq(toolMemories.toolName, toolName)))
+          const deleted = await db.delete(toolMemories).where(and(eq(toolMemories.id, id), eq(toolMemories.toolName, toolName), eq(toolMemories.source, "agent")))
             .returning({ id: toolMemories.id }).all();
           if (deleted.length === 0) return { error: `No memory ${id} of this data source` };
           await logOp("delete", undefined, id);
@@ -96,7 +106,7 @@ export function makeMemoryExecute(db: Db, toolName: string, sessionId?: string) 
         if (!trimmed) return { error: "note is empty after cleanup" };
         const updated = await db.update(toolMemories)
           .set({ note: trimmed })
-          .where(and(eq(toolMemories.id, id), eq(toolMemories.toolName, toolName)))
+          .where(and(eq(toolMemories.id, id), eq(toolMemories.toolName, toolName), eq(toolMemories.source, "agent")))
           .returning({ id: toolMemories.id })
           .all();
         if (updated.length === 0) return { error: `No memory ${id} of this data source` };

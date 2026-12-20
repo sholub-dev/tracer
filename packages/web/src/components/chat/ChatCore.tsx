@@ -522,6 +522,7 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
         compact={compact}
         dock={
           <>
+            {isLoading && <ActivityLine message={status === "streaming" ? lastMessage : undefined} />}
             <FollowUpTimerBar sessionId={chatId} />
             {composer ?? readOnlyNotice}
           </>
@@ -545,7 +546,6 @@ export const ChatCore = forwardRef<ChatCoreRef, ChatCoreProps>(function ChatCore
             onAsk={canAnswer ? handleAsk : undefined}
           />
         ))}
-        <ActivityLine active={isLoading} />
         {!readOnly && !inputDisabled && needsContinue && (
           <NoticeRow action={<Button variant="outline" size="sm" onClick={handleContinue}>Continue</Button>}>
             The reply was interrupted.

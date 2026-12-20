@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ModelMessage, UIMessage } from "ai";
-import { buildTranscript, cardProblems, harnessNote, questionIndex, reviewConclusion, reviewProblems, REVIEW_FAILED } from "./review.js";
+import { buildTranscript, harnessNote, questionIndex, reviewConclusion, REVIEW_FAILED } from "./review.js";
 import { CONFIG } from "../../config.js";
 
 const history: ModelMessage[] = [
@@ -91,13 +91,6 @@ test("step reads reach the reviewer without the result wrapper", () => {
   assert.match(t, /Result run_query: 12 rows$/);
 });
 
-test("a review that ends in OK is a pass", () => {
-  assert.equal(reviewProblems("OK"), null);
-  assert.equal(reviewProblems("All numbers appear in results.\nNo repeats.\n\n**OK**"), null);
-  assert.equal(reviewProblems("  "), null);
-  assert.equal(reviewProblems("- The headline lacks the lead.\n- Gap is empty."), "- The headline lacks the lead.\n- Gap is empty.");
-});
-
 test("the transcript shows results of earlier questions in the session", () => {
   const messages: ModelMessage[] = [
     { role: "user", content: "Biggest drop?" },
@@ -107,19 +100,6 @@ test("the transcript shows results of earlier questions in the session", () => {
   const t = buildTranscript(messages, 2);
   assert.match(t, /^Question: Who sent them\?/);
   assert.match(t, /Earlier in this session:\nUser: Biggest drop\?\nResult execute_nrql: requests,4048\nThe reply to the question:/);
-});
-
-test("only the PROBLEMS section of a card review goes back, and OK is a pass", () => {
-  assert.equal(cardProblems("CLAIMS\n- headline: 12,345 errors | 12345 errors\nPROBLEMS\nOK"), null);
-  assert.equal(cardProblems("### CLAIMS\n- headline: x | NONE\n### PROBLEMS\n- gap: lacks a runner-up."), "- gap: lacks a runner-up.");
-  assert.equal(cardProblems("**PROBLEMS:**\n- headline: no number."), "- headline: no number.");
-  assert.equal(cardProblems("CLAIMS\n- impact: 195,396 | 195396\nPROBLEMS: none of these hold.\nWait, the sum matches.\nPROBLEMS OK"), null);
-  assert.equal(cardProblems("CLAIMS\n- headline: 19.84s | 19.84\nPROBLEMS\n- headline: the lead is wrong. Wait, 38.999 - 19.16 = 19.839, that rounds right.\nOK"), null);
-});
-
-test("a card review without a PROBLEMS header falls back to the last-line check", () => {
-  assert.equal(cardProblems("Reasoning.\nOK"), null);
-  assert.equal(cardProblems("headline is a symptom."), "headline is a symptom.");
 });
 
 test("earlier cards stay out of the review transcript", () => {
@@ -148,9 +128,7 @@ test("a follow-up review sees the card the person got, not the drafts the review
   assert.doesNotMatch(t, /Treasury draft|Current draft/);
 });
 
-test("an alert summary review reply is parsed like a card review, and the summary is not evidence", () => {
-  assert.equal(cardProblems("CLAIMS\n- issues[0].errors: 76 × Auth0Exception | 76,Auth0Exception\nPROBLEMS\nOK"), null);
-  assert.equal(cardProblems("CLAIMS\n- issues[0].errors: 318 × Auth0Exception | NONE\nPROBLEMS\n- issues[0].errors: 318 is the endpoint total, not the Auth0Exception count."), "- issues[0].errors: 318 is the endpoint total, not the Auth0Exception count.");
+test("an alert summary draft is not evidence", () => {
   const messages: ModelMessage[] = [
     { role: "user", content: "Check the alert" },
     { role: "assistant", content: [{ type: "tool-call", toolCallId: "s", toolName: "report_alert_summary", input: { policy: "draft" } }] },
@@ -159,12 +137,30 @@ test("an alert summary review reply is parsed like a card review, and the summar
   assert.doesNotMatch(buildTranscript(messages, 0), /report_alert_summary|draft/);
 });
 
-test("a review call that fails returns the failed marker, and a stop by the user returns null", async () => {
+test("a review call that fails returns the failed marker, including when the user stops", async () => {
   const failing = { specificationVersion: "v3", provider: "test", modelId: "m", supportedUrls: {}, doGenerate: async () => { throw new Error("boom"); }, doStream: async () => { throw new Error("boom"); } };
   const ask = (signal?: AbortSignal) => reviewConclusion({} as never, "s1", failing as never, "m", {} as never, [{ role: "user", content: "why?" }], signal, undefined, 0, []);
   assert.equal(await ask(), REVIEW_FAILED);
-  assert.equal(reviewProblems(REVIEW_FAILED), REVIEW_FAILED, "the marker is never read as a pass");
   const stopped = new AbortController();
   stopped.abort();
-  assert.equal(await ask(stopped.signal), null);
+  assert.equal(await ask(stopped.signal), REVIEW_FAILED);
+});
+
+test("the judge continues its conversation: round two sends only what ran since, after its own earlier reply", async () => {
+  const seen: unknown[][] = [];
+  const model = {     specificationVersion: "v3", provider: "test", modelId: "m", supportedUrls: {}, doStream: async () => { throw new Error("no"); },
+    doGenerate: async (o: { prompt: unknown[] }) => { seen.push(o.prompt); return { content: [{ type: "text", text: "FACTS\nNo count\nPROBLEMS\n- The 401 count has no result." }], finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 1, noCache: 1 }, outputTokens: { total: 1, text: 1 } }, warnings: [] }; }   };
+  const thread = { messages: [] as ModelMessage[], transcript: "" };
+  const run = (extra: ModelMessage[]) => reviewConclusion({} as never, "s1", model as never, "m", {} as never, [{ role: "user", content: "why?" }, ...extra], undefined, undefined, 0, [], [], thread);
+  const call = (id: string, title: string): ModelMessage[] => [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "nrql", input: { title } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName: "nrql", output: { type: "text", value: `result of ${title}` } }] },
+  ];
+  await run(call("a", "first query"));
+  await run([...call("a", "first query"), ...call("b", "second query")]);
+  const second = JSON.stringify(seen[1]);
+  assert.equal(seen[1].filter((m) => (m as { role: string }).role === "user").length, 2, "the first round stays in the conversation");
+  assert.match(second, /- The 401 count has no result\./, "the judge's own reply is in it");
+  assert.match(second, /second query/);
+  assert.equal((second.match(/first query/g) ?? []).length, 2, "the first query is read once, in round one (call and result)");
 });

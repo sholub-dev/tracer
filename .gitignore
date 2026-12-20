@@ -11,3 +11,6 @@ dist/
 docs/plans/
 docs/hero-animation/node_modules/
 dist-ios/
+
+# Local evaluation captures may contain private telemetry.
+evals-out/

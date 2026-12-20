@@ -6,8 +6,6 @@ import { buildNewRelicIssueTools, createNewRelicDirectTools } from "./tools.js";
 import { withFixHint } from "./nrql-errors.js";
 
 const stub = (over: Record<string, unknown> = {}) => ({
-  ackIssue: async () => ({ error: "ack failed" }),
-  resolveIssue: async () => ({ error: "close failed" }),
   aiIssuesPage: async () => ({
     issues: [
       { issueId: "i1", state: "ACTIVATED", title: ["T1"], conditionName: ["C1"], incidentIds: ["n1"] },
@@ -18,17 +16,10 @@ const stub = (over: Record<string, unknown> = {}) => ({
   ...over,
 }) as unknown as NewRelicProvider;
 
-test("chat tools include the issue tools", () => {
+test("investigations can inspect issues without mutating them", () => {
   const { tools } = createNewRelicDirectTools(stub());
-  for (const name of ["execute_nrql", "list_nr_issues", "ack_nr_issue", "close_nr_issue"]) assert.ok(name in tools, name);
-});
-
-test("ack and close return the provider result unchanged", async () => {
-  const tools = buildNewRelicIssueTools(stub()) as Record<string, any>;
-  assert.deepEqual(await tools.ack_nr_issue.execute({ issueId: "i1" }, {}), { error: "ack failed" });
-  assert.deepEqual(await tools.close_nr_issue.execute({ issueId: "i1" }, {}), { error: "close failed" });
-  const ok = buildNewRelicIssueTools(stub({ ackIssue: async () => ({ ok: true }) })) as Record<string, any>;
-  assert.deepEqual(await ok.ack_nr_issue.execute({ issueId: "i1" }, {}), { ok: true });
+  assert.ok("list_nr_issues" in tools && "execute_nrql" in tools);
+  assert.ok(!("ack_nr_issue" in tools || "close_nr_issue" in tools));
 });
 
 test("list_nr_issues filters by state and returns an error instead of throwing", async () => {
@@ -136,7 +127,7 @@ test("execute_nrql appends a fix after the original error", async () => {
     ["NerdGraph error: NRQL Syntax Error: Error at line 1 position 190, unexpected 'DESC'", "SELECT count(*) FROM T FACET a ORDER BY count(*) DESC", "without ASC or DESC"],
     ["NerdGraph error: NRQL Syntax Error: Error at line 1 position 90, unexpected 'ASC'", "SELECT count(*) FROM T FACET a ORDER BY count(*) ASC", "LIMIT MAX"],
     ["NerdGraph error: Unknown function percentage()", "SELECT max(percentage(count(*), WHERE error IS TRUE)) FROM T", "cannot be nested"],
-    ["NerdGraph error: TIMESERIES supports a maximum of 366 buckets. Query has 1440.", "SELECT count(*) FROM T SINCE '2026-10-19 00:00:00' UNTIL '2026-10-20 00:00:00' TIMESERIES 1 minute", "at least 5 minutes"],
+    ["NerdGraph error: TIMESERIES supports a maximum of 366 buckets. Query has 1440.", "SELECT count(*) FROM T SINCE '2024-01-01 00:00:00' UNTIL '2024-01-02 00:00:00' TIMESERIES 1 minute", "at least 5 minutes"],
     ["NerdGraph error: TIMESERIES supports a maximum of 366 buckets. Query has 900.", "SELECT count(*) FROM T SINCE 7 days ago TIMESERIES 10 minutes", "at least 30 minutes"],
     ["NerdGraph error: TIMESERIES supports a maximum of 366 buckets. Query has 900.", "SELECT count(*) FROM T TIMESERIES 10 minutes", "366 or less"],
     ["NerdGraph error: NRQL Syntax Error: Error at line 1 position 8, unexpected 'count(*), count(DISTINCT `a`'", "SELECT count(*), count(DISTINCT `a`) FROM T", "uniqueCount(x)"],
@@ -197,7 +188,8 @@ test("the model reads issues as a table with open issues first, under the result
   assert.equal(tools.list_nr_issues.toModelOutput({ output: { error: "boom" } }).value, "<tool_result>\nError: boom\n</tool_result>");
 });
 
-const REAL = "SELECT count(*) FROM Span WHERE appName = 'PROD-SVC-CREDIT-CARD-ACCOUNT' AND category = 'http' SINCE '2026-10-19 17:10:00' UNTIL '2026-10-19 17:35:00' FACET `transaction.name` LIMIT 10";
+const SPAN_QUERY = "SELECT count(*) FROM Span WHERE appName = 'demo-catalog' AND category = 'http' SINCE '2024-01-01 12:00:00' UNTIL '2024-01-01 12:30:00'";
+const FACET_QUERY = SPAN_QUERY + " FACET `transaction.name` LIMIT 10";
 const probing = (probe: () => Promise<unknown>) => {
   const sent: string[] = [];
   const tool = nrqlTool(async (q) => {
@@ -209,15 +201,15 @@ const probing = (probe: () => Promise<unknown>) => {
 const countRows = (n: number) => async () => ({ rows: [{ count: n }], futureRemoved: 0, window: null, messages: [] });
 
 test("execute_nrql explains an empty FACET result when rows match without the attribute", async () => {
-  const { sent, run } = probing(countRows(27295));
-  const text = await run(REAL);
-  assert.match(text, /No results, but 27295 rows match the FROM and WHERE clauses in this window: none of them has transaction\.name\. FACET on an attribute the rows lack returns nothing; check the names with keyset\(\)\./);
+  const { sent, run } = probing(countRows(42));
+  const text = await run(FACET_QUERY);
+  assert.match(text, /No results, but 42 rows match the FROM and WHERE clauses in this window: none of them has transaction\.name\. FACET on an attribute the rows lack returns nothing; check the names with keyset\(\)\./);
   assert.equal(sent.length, 2);
-  assert.equal(sent[1], "SELECT count(*) FROM Span WHERE appName = 'PROD-SVC-CREDIT-CARD-ACCOUNT' AND category = 'http' SINCE '2026-10-19 17:10:00' UNTIL '2026-10-19 17:35:00' WITH TIMEZONE '" + sent[0].match(/TIMEZONE '(.+)'$/)![1] + "'");
+  assert.equal(sent[1], SPAN_QUERY + " WITH TIMEZONE '" + sent[0].match(/TIMEZONE '(.+)'$/)![1] + "'");
 });
 
 test("execute_nrql says when no row matches an empty FACET query", async () => {
-  assert.match(await probing(countRows(0)).run(REAL.replace("count(*)", "count(*) AS 'n'")), /\nNo row matches the FROM and WHERE clauses in this window\.$/);
+  assert.match(await probing(countRows(0)).run(FACET_QUERY.replace("count(*)", "count(*) AS 'n'")), /\nNo row matches the FROM and WHERE clauses in this window\.$/);
 });
 
 test("execute_nrql probe drops TIMESERIES, ORDER BY and COMPARE WITH and keeps the rest", async () => {
@@ -243,13 +235,13 @@ test("execute_nrql runs no probe for an empty result without FACET or with FACET
 });
 
 test("execute_nrql adds no note when the probe fails", async () => {
-  const text = await probing(failWith("boom")).run(REAL);
+  const text = await probing(failWith("boom")).run(FACET_QUERY);
   assert.doesNotMatch(text, /No results, but|No row matches|boom/);
 });
 
 test("execute_nrql keeps the probe out of the query parts", async () => {
   const { sent, run } = probing(countRows(3));
-  await run(REAL);
+  await run(FACET_QUERY);
   assert.equal(sent.length, 2);
   const tool = nrqlTool(async () => ({ rows: [], futureRemoved: 0, window: null, messages: [] }));
   assert.equal((await tool.execute({ query: "SELECT count(*) FROM Log SINCE 1 hour ago" }, { toolCallId: "c" })).parts.length, 1);
@@ -262,4 +254,40 @@ test("execute_nrql notes aggregates without an AS alias and stays quiet when ali
   assert.doesNotMatch(await runNrql(nrql({}), "SELECT count(*) AS 'Requests' FROM Log SINCE 1 day ago"), note);
   assert.doesNotMatch(await runNrql(nrql({}), "SELECT * FROM Log SINCE 1 day ago"), note);
   assert.doesNotMatch(await runNrql(nrql({}), "SHOW EVENT TYPES"), note);
+});
+
+test("a filter inside a percentage does not change what a sibling count measures", async () => {
+  let calls = 0;
+  const { tools } = createNewRelicDirectTools(stub({
+    executeNrql: async () => {
+      calls++;
+      return { rows: [{ Errors: 4 }], messages: [], futureRemoved: 0 };
+    },
+  }));
+  const run = (query: string) => (tools.execute_nrql as any).execute({ query, title: "Requests" }, {});
+  const bad = await run("SELECT count(*) AS 'Errors', percentage(count(*), WHERE error IS true) AS 'Error Rate (%)' FROM Transaction WHERE appName = 'demo-orders' FACET request.uri SINCE 1 hour ago");
+  assert.match(bad.error, /counts all transactions/);
+  assert.equal(calls, 0);
+  for (const query of [
+    "SELECT count(*) AS 'Errors' FROM TransactionError",
+    "SELECT count(*) AS 'Errors' FROM Transaction WHERE error IS true",
+    "SELECT count(*) AS 'Requests', filter(count(*), WHERE error IS true) AS 'Errors' FROM Transaction",
+  ]) assert.equal((await run(query)).error, undefined);
+  assert.equal(calls, 3);
+});
+
+test("an entity-scoped lookup excludes lookalikes and keeps the page limitation", async () => {
+  const issues = ["demo-orders", "sample-orders", "demo-orders-api", undefined].map((entity, i) => ({
+    issueId: String(i), state: "ACTIVATED", entityNames: entity ? [entity] : null,
+  }));
+  const tools = buildNewRelicIssueTools(stub({ aiIssuesPage: async () => ({ issues, truncated: true }) })) as Record<string, any>;
+  const tool = tools.list_nr_issues;
+  const output = await tool.execute({ entityName: "demo-orders" }, {});
+  assert.deepEqual(output.issues.map((i: { issueId: string }) => i.issueId), ["0"]);
+  assert.equal(output.truncated, true);
+  const empty = await tool.execute({ entityName: "demo-other" }, {});
+  const text = tool.toModelOutput({ output: empty }).value;
+  assert.match(text, /No explicit entity matches/);
+  assert.match(text, /Do not infer absence/);
+  assert.doesNotMatch(text, /demo-orders/);
 });

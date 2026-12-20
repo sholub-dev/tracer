@@ -4,13 +4,13 @@
  */
 
 export const NR_AUTH_STOP_RULE = `## Authentication Failure — STOP IMMEDIATELY
-If any query returns an authentication or permission error (e.g. "Invalid API key", "401", "403", "Unauthorized"), **STOP ALL FURTHER TOOL CALLS** and report:
-1. The exact error message received.
-2. That the New Relic API key needs checking in Settings.
-Do NOT retry.
-Sibling calls in the same step may return the same auth error; treat them as one failure.`;
+Stop New Relic reads after a provider authentication or permission error. State the access limitation without credentials, raw provider messages or advice. A 401 or 403 inside retrieved application telemetry is an observation, not a provider authentication failure.`;
 
 const NRQL_QUICK_REFERENCE = `## NRQL Reference
+
+### Interpretation
+- Transaction error flags, TransactionError events, matching Log entries, Span records and Metric aggregates have different populations and sampling. Name the stream and its denominator. A successful HTTP code can coexist with a recorded exception. Distinct traces can contain retries, multiple requests or unrelated branches. Only linked parent and child observations establish a direct edge.
+- Separate an incident's open and close records, configured condition and retrospective measurements. Compare the same operator, occurrence rule and duration. Fixed historical buckets may differ from streaming evaluation through offset, aggregation, late data and missing signal. An EXPIRED close alone gives no evidence of recovery. Apdex is a score. Its change cannot be assigned to a specific group without evidence of scoring contributions.
 
 ### Clauses
 - \`SELECT func(attr) FROM EventType\` — required. Event types are **case-sensitive** (\`Transaction\` not \`transaction\`).
@@ -27,7 +27,7 @@ const NRQL_QUICK_REFERENCE = `## NRQL Reference
 - \`SLIDE BY N time_unit\` — sliding windows. Cannot use with TIMESERIES AUTO.
 - \`EXTRAPOLATE\` — compensate for APM event sampling. Only works with: count, average, sum, histogram, rate, percentage, apdex, stddev. Does NOT work with: uniqueCount, percentile, min, max, latest, earliest.
 - \`ORDER BY attr [ASC|DESC]\` — sorts the rows of a non-aggregation query.
-- \`FACET x ORDER BY max(duration) LIMIT n\` — ranks the facets by a function that is not the first in SELECT. It sorts highest first. Write no ASC or DESC there: \`ORDER BY agg DESC\` after FACET is a syntax error. Ascending order is not available. For the lowest values use \`LIMIT MAX\`, or \`FACET CASES\`, or a filter.
+- \`FACET x ORDER BY max(duration) LIMIT n\` — ranks the facets by a function that is not the first in SELECT. It sorts highest first. Use the aggregate expression, never its alias. To rank by total duration put sum(duration) first in SELECT or use FACET name ORDER BY sum(duration). Write no ASC or DESC there: \`ORDER BY agg DESC\` after FACET is a syntax error. Ascending order is not available. For the lowest values use \`LIMIT MAX\`, or \`FACET CASES\`, or a filter.
 - \`WITH TIMEZONE 'America/New_York'\` — affects literal times, time display and time functions. Tracer adds the user's timezone automatically; do not add it yourself.
 - Subqueries: \`WHERE x IN (SELECT ... FROM ...)\` or \`FROM (SELECT ... FACET y) WHERE ...\` — max 3 per query, cannot reference outer query attributes.
 
@@ -53,9 +53,11 @@ const NR_ANTI_PATTERNS = `## Common Mistakes — AVOID THESE
 - \`count(*)\` counts all rows. \`count(attr)\` counts non-null values only.
 - \`SELECT *\` over long ranges is slow — always aggregate for > 1 hour.
 - RLIKE is slower than LIKE — use LIKE when wildcards suffice.
-- \`COMPARE WITH\` + \`percentile()\` returns a JSON object (\`{"99": 0.984375}\`) instead of a plain number. To compare percentile values across periods, run two separate queries with explicit \`SINCE\`/\`UNTIL\` ranges rather than using \`COMPARE WITH\`.`;
+- Use COMPARE WITH for percentile comparisons too. The nested keys identify the percentile. Include mean and P99 duration in milliseconds in both matched reads. No separate read per percentile.`;
 
 export const NR_INSIDE_OUT_DEBUGGING = `## Inside-Out Debugging
+
+Use exact entity and environment labels from the data. For HTTP failures, group affected requests by the available path, outcome and client fields together. Distinguish failed transactions from TransactionError events. Use list_nr_alert_conditions for the condition definition. A threshold alone cannot recreate alert state.
 
 **With a specific identifier** (ID, error message, trace ID, user):
 1. Find it. Look in the event type most likely to hold it: TransactionError, Transaction, Log or Span (for example \`\\\`error.message\\\` LIKE '%value%'\`, \`request.uri LIKE '%value%'\`). Try the other types when it does not match.
@@ -68,9 +70,9 @@ export const NR_INSIDE_OUT_DEBUGGING = `## Inside-Out Debugging
 2. FACET by app, transaction, host or error class to find the part that changed. Then follow it.
 3. Once you have a specific identifier, switch to the "with identifier" flow above.
 
-**Slow responses or an Apdex drop:** a response time is a sum of parts. Find the part that grew, follow it to the service or resource that owns it, and start again there.
+**Slow responses or an Apdex drop:** component times can overlap. Follow the part that grew to its service or resource.
 - Measure what the user measures. The app's own Apdex is in the metric \`apm.service.apdex\` (per transaction: \`apm.service.transaction.apdex\`). Read it with \`apdex(apm.service.apdex)\`. \`average()\` or \`min()\` of it is not a score. Nested aggregates such as \`min(apdex(...))\` or \`max(percentage(...))\` are not allowed. Server-side errors count as frustrated at any response time, so an Apdex drop can be errors, not slowness. \`apdex(duration, t: ...)\` ignores errors and uses a T you choose.
-- Split the time against a normal window: database, external calls, and the service's own code (Transaction \`databaseDuration\`, \`externalDuration\`, \`databaseCallCount\`, \`externalCallCount\`). More calls per request and slower calls are different causes.
+- In one paired Transaction read FACET name, measure total duration (sum first to rank time spent), count, mean duration, average databaseDuration, externalDuration and call counts together. Compare the same operations, even if volume fell. A top list by count can miss the time driver. Separate more calls from slower calls and never subtract overlapping averages.
 - Each part has an owner with its own data. External time: \`apm.service.external.host.duration\` by \`external.host\` names the called host; find its service and investigate it. Database time: \`apm.service.datastore.operation.duration\` by \`datastoreType\`, \`table\`, \`operation\`, and \`db.statement\` on datastore spans. Own time: load, \`apm.service.cpu.usertime.utilization\`, \`apm.service.memory.physical\`, \`apm.service.instance.count\`, host samples, and CPU throttling in \`K8sContainerSample\`. Changes: \`ChangeTrackingEvent\` and \`Deployment\`.
 - Caller to callee: take \`external.host\`, or the downstream span in a trace (\`http.url\`, \`category\`). Find the service that owns it (its \`appName\`). Query that service with the same method.
 - Compare a host or instance with its healthy peers (\`FACET host\`). This separates one bad node from a service-wide cause.
@@ -82,23 +84,9 @@ export const NR_INSIDE_OUT_DEBUGGING = `## Inside-Out Debugging
 
 **Identifier extraction:** \`error.message\` often contains IDs — extract with \`capture()\` or \`LIKE\` and search across types. \`request.uri\` has entity IDs (e.g. \`/api/users/12345\`). Custom attributes: \`keyset() FROM Transaction\`.`;
 
-const NR_SERVICE_HEALTH_RUNBOOK = `## Service Health Runbook
-
-Judge health per entity type from its signals against a normal window. Find which entity types exist for the service (APM application, Browser application, or both). If none exists, report that no monitorable entity was found.
-
-**Signals**
-- APM: latency P99 and median, error rate, throughput and success count, outbound call errors and duration.
-- Browser: JS errors, AJAX error rate and time, LCP, AJAX volume.
-
-**Method**
-- Choose the baseline from the traffic pattern. The same weekday and hour a week earlier is the usual choice. Never compare a weekday with a weekend. Pick a window free of known incidents and say which one you picked.
-- Report each change with both numbers. Judge its size against the normal variation of that signal.
-- A moved signal is a symptom. Follow it with the slow-response method or the chain.
-- Put several moved signals on one timeline. A shared onset points to one cause.
-- If you cannot evaluate a signal, mark it N/A and give the reason.
-
-### Reporting Format
-Do not write a separate verdict line. Give the overall verdict first, then each signal's current value against its baseline. Show the signals that matter most with queries (for example \`COMPARE WITH 1 week ago\` for current against baseline).`;
+const NR_COMPARISONS = `## Comparing service performance
+Use comparable periods for the same population. For seasonal traffic, COMPARE WITH 1 week ago plus the same relative query with shiftWeeks 2 gives three matched controls. Read the actual windows. For a fleet, FACET appName compares each service with itself.
+Follow the change, even if the overall success score looks good. If typical or tail latency is higher than comparable history, investigate the slow requests. Contrast their operation mix, duration and component times with the control (FACET name COMPARE WITH). Averages alone can hide a changing tail. For failures, compare counts and rates by operation and error class. Chart when the change happened with TIMESERIES.`;
 
 const NR_QUERY_DEFAULTS = `## Query Defaults
 - Always include \`SINCE\`. Match the window to the question.
@@ -154,7 +142,7 @@ const NR_CROSS_SIGNAL = `## Cross-Signal Correlation
 
 const NR_ALERTS = `## Alerts: Issues, Incidents, Policies
 - A **condition** belongs to a **policy**. A condition opens an **incident**. New Relic groups related incidents into one **issue**.
-- Issue states are CREATED, ACTIVATED, DEACTIVATED and CLOSED. Read them from the issue tools for "what is open now".
+- Issue states are CREATED, ACTIVATED, DEACTIVATED and CLOSED. Read them from the issue tools for "what is open now". An 'open' event on NrAiIncident marks the moment an incident started: counting open events in a window counts the incidents that started in it, not the incidents that are open now. For "what is open now", use the issue tools. Limit state claims to the issues returned. An entity filter or incomplete page cannot establish absence. Name only the conditions, policies and entities that a result lists.
 - Incident history: NRQL on \`NrAiIncident\`. Fields: \`incidentId\`, \`event\` ('open' or 'close'), \`policyName\`, \`policyId\`, \`conditionName\`, \`conditionId\`.`;
 
 export const NR_DOMAIN_KNOWLEDGE = `${NR_QUERY_DEFAULTS}
@@ -167,6 +155,6 @@ ${NRQL_QUICK_REFERENCE}
 
 ${NR_ANTI_PATTERNS}
 
-${NR_SERVICE_HEALTH_RUNBOOK}
+${NR_COMPARISONS}
 
 ${NR_ALERTS}`;

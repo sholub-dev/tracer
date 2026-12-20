@@ -25,7 +25,7 @@ export function Inline({ text, highlight = false }: { text: string; highlight?: 
   for (const m of text.matchAll(MARKS)) {
     if (m.index > last) out.push(...plain(last, m.index));
     out.push(m[1] !== undefined
-      ? <strong key={m.index} className="font-semibold text-foreground">{m[1]}</strong>
+      ? <strong key={m.index} className="font-semibold text-foreground"><Inline text={m[1]} /></strong>
       : <code key={m.index} className="rounded bg-muted px-1 font-mono text-[0.9em] text-foreground [overflow-wrap:anywhere]">{m[2]}</code>);
     last = m.index + m[0].length;
   }

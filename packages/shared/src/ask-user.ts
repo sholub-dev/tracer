@@ -7,7 +7,7 @@ export const askUserSchema = z.object({
   options: z.array(z.object({
     label: z.string().describe("The answer as a short phrase. It is sent as the person's reply when they press it."),
     detail: z.string().optional().describe("One line that says what this answer leads to. Omit it when the label is clear."),
-  })).min(2).max(MAX_ASK_OPTIONS).describe("The answers to offer, each a concrete next action and mutually exclusive."),
+  })).min(2).max(MAX_ASK_OPTIONS).describe("The answers to offer, mutually exclusive investigative scopes only, never remedies."),
 });
 
 export type AskUser = z.infer<typeof askUserSchema>;

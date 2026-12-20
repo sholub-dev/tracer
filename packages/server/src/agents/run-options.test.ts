@@ -1,3 +1,4 @@
+import { diagnosticRead } from "../tools/diagnostic-reads.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3-multiple-ciphers";
@@ -20,7 +21,7 @@ async function env() {
   await runSetup(setupDriver);
   const provider = {
     name: "newrelic", type: "newrelic", connected: true,
-    getChatTools: () => ({ tools: { close_nr_issue: { id: "unscoped" }, query: {} }, promptFragments: [] }),
+    getChatTools: () => ({ tools: { close_nr_issue: { id: "unscoped" }, query: diagnosticRead({}), pretend_read: { execute: () => { throw Error("unexpected action") } } }, promptFragments: [] }),
   };
   const providers = { whenLoaded: async () => {}, reconnectDisconnected: async () => {}, getAllProviders: () => [provider], getProvider: () => provider };
   const context = { db, providers, activeStreams: new Map() } as unknown as Context;
@@ -47,7 +48,7 @@ test("only a monitor run must end with a finding card", async () => {
   assert.equal((await chatRunOptions(context, "none")).requireFinding, false);
 });
 
-test("a chat turn gets every tool; an unattended run of a monitor session gets no write tool of its own", async () => {
+test("chat, scheduled runs and retries never expose external writes or unregistered reads", async () => {
   const { db, context } = await env();
   await writeSlackConfig(db, { webhookUrl: "https://hooks.slack.com/services/T/B/x" });
   await writeJiraConfig(db, { domain: "example", email: "a@b.c", apiToken: "t" });
@@ -55,22 +56,25 @@ test("a chat turn gets every tool; an unattended run of a monitor session gets n
   const session = ["ask_user", "report_finding", "set_timer"];
 
   const chat = await names(await buildRunOptions(context, { sessionId: "c1", scope: UNIFIED_SCOPE, interactive: true }));
-  assert.deepEqual(chat, ["add_jira_comment", "close_nr_issue", "get_jira_issue", "post_slack_message", "query", ...session].sort());
+  assert.deepEqual(chat, ["query", ...session].sort());
+
+  const scheduled = await names(await buildRunOptions(context, { sessionId: "c1", kind: "api" }));
+  assert.ok(!scheduled.includes("set_timer"));
 
   // A firing or a wake-up: the scheduler supplies the tools of the run.
   const scoped = { close_nr_issue: { id: "scoped" }, report_alert_summary: {} };
   const firing = await collect(await buildRunOptions(context, { sessionId: "s1", kind: "monitor", scope: UNIFIED_SCOPE, extras: scoped, onComplete: () => {} }));
-  assert.deepEqual(Object.keys(firing).sort(), ["close_nr_issue", "get_jira_issue", "query", "read_past_session", "report_alert_summary", ...session].sort());
-  assert.deepEqual(firing.close_nr_issue, { id: "scoped" }, "only the close tool limited to the firing's issues");
+  assert.deepEqual(Object.keys(firing).sort(), ["query", "read_past_session", "report_alert_summary", ...session].sort());
+  assert.equal(firing.close_nr_issue, undefined);
 
   const wakeup = await names(await buildRunOptions(context, { sessionId: "s1", kind: "monitor", scope: UNIFIED_SCOPE, extras: { report_alert_summary: {} }, onComplete: () => {} }));
-  assert.deepEqual(wakeup, ["get_jira_issue", "query", "read_past_session", "report_alert_summary", ...session].sort());
+  assert.deepEqual(wakeup, ["query", "read_past_session", "report_alert_summary", ...session].sort());
 
   // A re-run of a firing that never reported, started from the chat.
   const rerun = await names(await chatRunOptions(context, "s1"));
-  assert.deepEqual(rerun, ["get_jira_issue", "query", "read_past_session", "report_alert_summary", ...session].sort());
+  assert.deepEqual(rerun, ["query", "read_past_session", "report_alert_summary", ...session].sort());
 
-  // A person's later turn in the session of a reported firing keeps every tool.
+  // A later chat turn has the same read-only permissions as ordinary chat.
   await db.update(monitorTriggers).set({ reported: "done" }).run();
   const later = await names(await chatRunOptions(context, "s1"));
   assert.deepEqual(later, [...chat, "read_past_session"].sort());
@@ -86,10 +90,10 @@ test("the prompt of a monitor run names no tool the run lacks", async () => {
   };
   const monitor = await prompt(await buildRunOptions(context, { sessionId: "s1", kind: "monitor", scope: UNIFIED_SCOPE }));
   assert.doesNotMatch(monitor, /post_slack_message|add_jira_comment|post comments/);
-  assert.match(monitor, /get_jira_issue/);
+  assert.doesNotMatch(monitor, /get_jira_issue|read_revision|read_context/);
   const chat = await prompt(await buildRunOptions(context, { sessionId: "c1", scope: UNIFIED_SCOPE, interactive: true }));
-  assert.match(chat, /post_slack_message/);
-  assert.match(chat, /add_jira_comment/);
+  assert.doesNotMatch(chat, /post_slack_message/);
+  assert.doesNotMatch(chat, /add_jira_comment/);
 });
 
 test("a monitor run gets its extras and its completion hook, also when resumed", async () => {
@@ -98,7 +102,8 @@ test("a monitor run gets its extras and its completion hook, also when resumed",
   const extras = { close_nr_issue: { id: "scoped" }, report_alert_summary: {} };
   const options = await buildRunOptions(context, { sessionId: "s1", kind: "monitor", scope: UNIFIED_SCOPE, extras, onComplete: (o) => done.push(o) });
   const collected = await options.collectTools({} as never);
-  assert.deepEqual((collected.tools as Record<string, unknown>).close_nr_issue, { id: "scoped" });
+  assert.equal((collected.tools as Record<string, unknown>).close_nr_issue, undefined);
+  assert.ok((collected.tools as Record<string, unknown>).report_alert_summary);
   collected.afterComplete?.({} as never);
   options.onFailed?.("boom");
   assert.deepEqual(done, [{}, { error: "boom" }]);

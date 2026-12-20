@@ -51,11 +51,12 @@ test("saveConfig refuses a PostHog host that is not https and a project ID that 
 
 test("saveConfig keeps a stored secret when the client sends its masked form", async () => {
   const { api, stored } = await posthogCaller();
-  await api.saveConfig({ type: "posthog", config: { apiKey: "phx_secret_1234", projectId: "1" } });
+  const original = "demo-" + "a".repeat(12);
+  await api.saveConfig({ type: "posthog", config: { apiKey: original, projectId: "1" } });
   const shown = (await api.getConfigs()).find((c) => c.type === "posthog")!.config;
-  assert.notEqual(shown.apiKey, "phx_secret_1234");
+  assert.notEqual(shown.apiKey, original);
   await api.saveConfig({ type: "posthog", config: { ...shown, projectId: "2" } });
-  assert.deepEqual(await stored("posthog"), { apiKey: "phx_secret_1234", projectId: "2" });
+  assert.deepEqual(await stored("posthog"), { apiKey: original, projectId: "2" });
   await api.saveConfig({ type: "posthog", config: { ...shown, apiKey: "phx_new_key" } });
   assert.equal((await stored("posthog")).apiKey, "phx_new_key");
 });

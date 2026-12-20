@@ -169,6 +169,8 @@ export async function runSetup(sqlite: SetupDriver): Promise<void> {
     ["tool_memories", "source", "TEXT NOT NULL DEFAULT 'agent'"],
     ["tool_memories", "last_used_at", "INTEGER"],
     ["chat_sessions", "kind", "TEXT"],
+    ["session_timers", "repeat_seconds", "INTEGER"],
+    ["session_timers", "last_at", "INTEGER"],
     ["chat_sessions", "summary", "TEXT"],
     ["chat_sessions", "summary_up_to", "INTEGER"],
     ["chat_sessions", "summary_created_at", "INTEGER"],

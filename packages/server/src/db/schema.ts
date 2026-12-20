@@ -139,6 +139,8 @@ export const sessionTimers = sqliteTable("session_timers", {
   fireAt: integer("fire_at"),
   note: text("note").notNull(),
   setAt: integer("set_at").notNull(),
+  repeatSeconds: integer("repeat_seconds"),
+  lastAt: integer("last_at"),
 }, (t) => [
   index("idx_session_timers_fire").on(t.fireAt),
 ]);

@@ -42,10 +42,10 @@ export const CONFIG = {
   // ── LLM defaults ──
 
   /** Single model default — chat, provider agents, and utility agents (titles, memory). */
-  defaultChatModel: { provider: "google", modelId: "gemini-3.7-flash" } as ModelConfig,
+  defaultChatModel: { provider: "google", modelId: "gemini-3.8-flash" } as ModelConfig,
 
   /** Models that support thinking/reasoning tokens. */
-  thinkingModels: new Set<string>(["gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3.5-flash", "gemini-3-flash-preview"] satisfies KnownModelId[]),
+  thinkingModels: new Set<string>(["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.1-pro-preview", "gemini-3.5-flash", "gemini-3-flash-preview"] satisfies KnownModelId[]),
 
   // ── MCP timeouts ──
 
@@ -73,8 +73,6 @@ export const CONFIG = {
   contextKeepSteps: 10,
   /** The mask moves only this often, so the model input stays identical between moves and the provider cache holds. */
   contextMaskEverySteps: 10,
-  /** Text of cut results the analysis cites, returned whole before the card. */
-  citedResultsMaxChars: 24_000,
 
   /**
    * Code-level cap on the reasoning ("thinking") text a model may stream within a
@@ -123,7 +121,6 @@ export const CONFIG = {
   /** A firing that would start a session waits this long for a Yes or No from an open Tracer window, then starts. */
   monitorFiringConfirmSeconds: 5,
   triageWatchMaxSeconds: 86_400,
-  triageLoopWindowSeconds: 86_400,
   /** Closed, nr_closed and left_open issue rows are deleted after this long. */
   triageRetentionSeconds: 7 * 86_400,
   /** Monitor firings with no session left and sync delete markers are deleted after this long. */
@@ -137,7 +134,7 @@ export const CONFIG = {
 
   timerMinMinutes: 1,
   timerMaxMinutes: 60,
-  /** A timer may not fire later than this after its session was created. */
+  /** Maximum lifetime of autonomous monitor follow-ups. */
   timerMaxAfterSessionSeconds: 86_400,
   timerMaxWakeupsPerTick: 3,
   timerBusyRetrySeconds: 60,

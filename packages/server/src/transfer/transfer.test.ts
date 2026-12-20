@@ -68,7 +68,7 @@ test("a message sealed for one purpose does not open as another", async () => {
 
 test("sealed data is compressed", async () => {
   const key = randomSecret();
-  const text = JSON.stringify(Array.from({ length: 2000 }, (_, i) => ({ id: i, name: "checkout-service", status: "error" })));
+  const text = JSON.stringify(Array.from({ length: 2000 }, (_, i) => ({ id: i, name: "demo-catalog", status: "error" })));
   const sealed = await seal(text, key, "snapshot");
   assert.ok(sealed.length < text.length / 5);
   assert.equal(await unseal(sealed, key, "snapshot"), text);
@@ -339,7 +339,7 @@ async function pairedDevices() {
   const computer = await seededDb();
   const phone = await freshDb();
   for (let i = 0; i < 20; i++) {
-    const messages = JSON.stringify(Array.from({ length: 50 }, (_, j) => ({ q: j, rows: Array.from({ length: 20 }, (_, k) => ({ app: `svc-${k}`, count: i * j * k, message: `Error ${k} in checkout` })) })));
+    const messages = JSON.stringify(Array.from({ length: 50 }, (_, j) => ({ q: j, rows: Array.from({ length: 20 }, (_, k) => ({ app: `demo-${k}`, count: i * j * k, message: `Error ${k} in checkout` })) })));
     await computer.insert(chatSessions).values({ id: `c${i}`, title: `Chat ${i}`, messages, status: "done" }).run();
   }
   const replace = await syncOnce(computer, phone);

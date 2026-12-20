@@ -1,3 +1,5 @@
+import { isDiagnosticRead } from "./diagnostic-reads.js";
+import { beginAnalysisTool } from "./analysis-tool.js";
 import type { Db } from "../db/driver.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import type { ChatMode } from "@tracer-sh/shared";
@@ -16,14 +18,12 @@ export async function collectChatTools(
   sessionId: string | undefined,
   mode: ChatMode,
   activeProvider?: string,
-  unattended = false,
 ): Promise<ChatToolsResult> {
   const { tools, promptFragments, systemPrompt, maxSteps, afterComplete, connectedProviders, providerTypes } =
-    await collectBaseTools(registry, db, sessionId, mode, activeProvider, true, unattended);
+    await collectBaseTools(registry, db, sessionId, mode, activeProvider);
 
   // Debug chat returns undefined tools when no providers are connected,
   // so server.ts can show a "no providers configured" fallback prompt.
-  // Keep tools if an always-on integration (e.g. Jira) contributed any.
   if (connectedProviders.length === 0 && Object.keys(tools).length === 0) {
     return { tools: undefined, promptFragments: [] };
   }
@@ -31,7 +31,17 @@ export async function collectChatTools(
   return { tools, promptFragments, systemPrompt, maxSteps, afterComplete, providerTypes };
 }
 
-/** The provider tools plus the tools every chat session gets. Run extras override tools of the same name. */
-export function withSessionTools(tools: Record<string, unknown>, db: Db, sessionId: string, extras: Record<string, unknown> = {}): Record<string, unknown> {
-  return { ...tools, set_timer: setTimerTool(db, sessionId), report_finding: reportFindingTool(), ask_user: askUserTool(), ...extras };
+/** Keep local timers separate from provider permissions. Automated chat rechecks cannot re-arm themselves. */
+export function withSessionTools(
+  tools: Record<string, unknown>, db: Db, sessionId: string, extras: Record<string, unknown> = {},
+  monitor = false, interactive = false,
+): Record<string, unknown> {
+  const allowed = monitor ? ["read_past_session", "report_alert_summary", "report_issue_status", "dismiss_alert"] : ["read_past_session"];
+  const local = Object.fromEntries(Object.entries(extras).filter(([name]) => allowed.includes(name)));
+  const reads = Object.fromEntries(Object.entries(tools).filter(([, v]) => v === beginAnalysisTool || isDiagnosticRead(v)));
+  return {
+    ...reads, ...local,
+    ...(monitor || interactive ? { set_timer: setTimerTool(db, sessionId, monitor) } : {}),
+    report_finding: reportFindingTool(), ask_user: askUserTool(),
+  };
 }

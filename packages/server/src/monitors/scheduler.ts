@@ -21,8 +21,8 @@ import { fireDueTimers } from "./timers.js";
 import { ensureFollowUp, handedOver, postToSlack } from "./follow-up.js";
 import { ingestLagSeconds, isIncidentQuery, nextWindow, openWindow } from "./window.js";
 import {
-  ackRemaining, checkWatches, closeCounts, closedCheckPrompt, conditionOf, findIssues, FIRING_MARK, forgetReports, triageEnabled, issuesPrompt, isWakeupTurn, pendingIssueIds, recordIssues, sessionStates, wakeupFailed,
-  monitorIssueTools, reportIssueStatusTool, TERMINAL_STATES, triageAfterRun, type FoundIssues, type Triage,
+  checkWatches, closedCheckPrompt, findIssues, FIRING_MARK, forgetReports, triageEnabled, issuesPrompt, isWakeupTurn, pendingIssueIds, recordIssues, sessionStates, wakeupFailed,
+  reportIssueStatusTool, TERMINAL_STATES, triageAfterRun, type FoundIssues, type Triage,
 } from "./triage.js";
 
 type Monitor = typeof monitors.$inferSelect;
@@ -129,7 +129,7 @@ async function completeFiring(
       // The provider's error text stays in the local log; Slack gets a fixed line.
       console.warn(`[monitor] "${monitor.name}" investigation failed:`, error);
       await notifySlack(context, monitor, triggeredAt, sessionId, {
-        action: "Investigation failed. Issues it did not close stay open.",
+        action: "Investigation failed. New Relic issues were left unchanged.",
         ping: true,
       });
       return;
@@ -145,10 +145,7 @@ async function completeFiring(
     const end = await ensureFollowUp(context, sessionId, outcome.latestReport);
     const states = await sessionStates(context, sessionId);
     const triage = await triageAfterRun(context, sessionId, found, states);
-    await Promise.all([
-      ackRemaining(context, states),
-      notifySlack(context, monitor, triggeredAt, sessionId, end === "handover" ? handedOver(triage) : triage, outcome),
-    ]);
+    await notifySlack(context, monitor, triggeredAt, sessionId, end === "handover" ? handedOver(triage) : triage, outcome);
   } catch (err) {
     console.error(`[monitor] "${monitor.name}" completion failed:`, err instanceof Error ? err.message : err);
   }
@@ -165,7 +162,7 @@ export async function firingRerun(context: Context, sessionId: string): Promise<
   return {
     tools: {
       report_alert_summary: reportAlertSummaryTool({ slack: await readSlackConfig(db) !== null }),
-      ...(pending.length > 0 ? { report_issue_status: reportIssueStatusTool(db, pending, sessionId), ...monitorIssueTools(context, pending, sessionId) }
+      ...(pending.length > 0 ? { report_issue_status: reportIssueStatusTool(db, pending, sessionId) }
         : isIncidentQuery(monitor.query) ? { dismiss_alert: dismissAlertTool() } : {}),
     },
     onComplete: (outcome) => void completeFiring(context, monitor, trigger.triggeredAt, sessionId, undefined, outcome),
@@ -398,7 +395,7 @@ async function startFiring(context: Context, monitor: Monitor, trigger: typeof m
     const issueIds = openIssues.map((i) => i.issueId);
     const checkClosed = onIncidents && openIssues.length === 0;
     const slack = slackConfig !== null;
-    const message = buildMessage(monitor, trigger.value, window, classified, past, checkClosed ? closedCheckPrompt(found, slack) : issuesPrompt(openIssues, await closeCounts(context.db, monitor.id, sessionId, openIssues.map((i) => ({ issueId: i.issueId, conditionName: conditionOf(i) })))), checkClosed, slack);
+    const message = buildMessage(monitor, trigger.value, window, classified, past, checkClosed ? closedCheckPrompt(found, slack) : issuesPrompt(openIssues), checkClosed, slack);
     const started = await start(context, {
       sessionId,
       kind: SESSION_KIND.MONITOR,
@@ -407,7 +404,7 @@ async function startFiring(context: Context, monitor: Monitor, trigger: typeof m
       tools: {
         read_past_session: readPastSessionTool(() => past),
         report_alert_summary: reportAlertSummaryTool({ slack }),
-        ...(openIssues.length > 0 ? { report_issue_status: reportIssueStatusTool(context.db, issueIds, sessionId), ...monitorIssueTools(context, issueIds, sessionId) } : {}),
+        ...(openIssues.length > 0 ? { report_issue_status: reportIssueStatusTool(context.db, issueIds, sessionId) } : {}),
         ...(checkClosed ? { dismiss_alert: dismissAlertTool() } : {}),
       },
       onComplete: (outcome) => void completeFiring(context, monitor, trigger.triggeredAt, sessionId, found, outcome),

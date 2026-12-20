@@ -85,3 +85,10 @@ export function analysisSectionParts<P extends { type: string }>(parts: Readonly
   if (!marker) return null;
   return parts.slice(marker.partIdx);
 }
+
+/** Allowed Google Cloud reads, shared with the activity display. */
+export const GCP_READ_NAMES = [
+  "list_log_entries", "list_log_names", "list_buckets", "list_views", "list_sinks", "list_log_scopes",
+  "list_metric_descriptors", "list_time_series", "list_alert_policies", "list_alerts",
+  "list_traces", "get_trace", "list_group_stats",
+] as const;

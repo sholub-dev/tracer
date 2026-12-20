@@ -94,6 +94,27 @@ export class NerdGraphClient {
     return res;
   }
 
+  /** Preserve every priority. A warning and a critical threshold can share a condition name. */
+  async alertConditions(name: string, signal?: AbortSignal) {
+    type Term = { priority: string; operator: string; threshold: number };
+    type Search = {
+      nextCursor: string | null;
+      nrqlConditions: { __typename: string; name: string; nrql: { query: string }; terms: Term[] }[];
+    };
+    type Res = { data?: { actor: { account: { alerts: { nrqlConditionsSearch: Search | null } } } } };
+    const res = await this.graphql<Res>(`query($accountId: Int!, $name: String!) {
+      actor { account(id: $accountId) { alerts { nrqlConditionsSearch(searchCriteria: { nameLike: $name }) {
+        nextCursor
+        nrqlConditions { __typename name nrql { query } terms { priority operator threshold } }
+      } } } }
+    }`, { name }, { signal });
+    const search = res.data?.actor.account.alerts.nrqlConditionsSearch;
+    if (!search || search.nextCursor) throw new Error("Incomplete condition list. Use a more specific condition name.");
+    return search.nrqlConditions.map((c) => ({
+      name: c.name, query: c.nrql.query, terms: c.terms, isStatic: c.__typename === "AlertsNrqlStaticCondition",
+    }));
+  }
+
   async aiIssues(filter: AiIssuesFilter, startMs: number, endMs: number): Promise<AiIssue[]> {
     return (await this.aiIssuesPage(filter, startMs, endMs)).issues;
   }
@@ -124,31 +145,5 @@ export class NerdGraphClient {
     }
     if (cursor) console.warn(`[newrelic] aiIssues stopped after ${AI_ISSUES_MAX_PAGES} pages; later issues were not read`);
     return { issues, truncated: cursor !== null };
-  }
-
-  ackIssue(issueId: string): Promise<{ ok: true } | { error: string }> {
-    return this.issueAction("aiIssuesAckIssue", issueId);
-  }
-
-  resolveIssue(issueId: string): Promise<{ ok: true } | { error: string }> {
-    return this.issueAction("aiIssuesResolveIssue", issueId);
-  }
-
-  /** Never throws. */
-  private async issueAction(mutation: "aiIssuesAckIssue" | "aiIssuesResolveIssue", issueId: string): Promise<{ ok: true } | { error: string }> {
-    try {
-      const res = await this.graphql<{ data?: Record<string, { error: string | null; result: { issueId: string } | null } | null> }>(
-        `mutation($accountId: Int!, $issueId: ID!) {
-          ${mutation}(accountId: $accountId, issueId: $issueId) { error result { issueId } }
-        }`,
-        { issueId },
-        { optIn: "AiIssues" },
-      );
-      const out = res.data?.[mutation];
-      if (out?.error) return { error: out.error };
-      return out?.result ? { ok: true } : { error: "No result from New Relic" };
-    } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err) };
-    }
   }
 }

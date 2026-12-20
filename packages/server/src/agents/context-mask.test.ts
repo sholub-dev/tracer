@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ModelMessage } from "ai";
 import { CONFIG } from "../config.js";
-import { citedOriginals, maskContext, restoreContext } from "./context-mask.js";
+import { maskContext, restoreContext } from "./context-mask.js";
 
 const big = (tag: string) => `<tool_result>\n${Array.from({ length: 40 }, (_, i) => `${tag} row ${i} ${"x".repeat(60)}`).join("\n")}\n</tool_result>`;
 const call = (id: string, toolName = "query", title?: string): ModelMessage => ({ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName, input: title ? { title } : {} }] });
@@ -80,13 +80,15 @@ test("masking twice changes nothing and restoring returns the original messages"
   assert.deepEqual(restoreContext(once, originals), msgs);
 });
 
-test("the analysis gets the whole text of the cut results its chain cites, within the cap", () => {
-  const call = (id: string, title: string): ModelMessage => ({ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "execute_nrql", input: { title } }] });
-  const messages = [call("a", "Ranking of all services"), call("b", "Callers"), call("c", "Uncited")];
-  const originals = new Map([["a", "svc-a,56250"], ["b", "x".repeat(50)], ["c", "never"]]);
-  const text = citedOriginals("Spike of 56,250 [Ranking of all services], sent by one client [callers].", messages, originals, 20)!;
-  assert.match(text, /Ranking of all services:\nsvc-a,56250/);
-  assert.match(text, /Call read_result for these cited results before the card: "b" \(Callers\)/);
-  assert.doesNotMatch(text, /never/);
-  assert.equal(citedOriginals("[Not cut]", messages, originals, 20), undefined);
+test("a stub names the query that produced the cut result", () => {
+  const long = "x".repeat(2000);
+  const messages = [
+    { role: "user", content: "q1" },
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: "c1", toolName: "execute_nrql", input: { title: "Errors 7d", query: "SELECT count(*)\n  FROM Error SINCE 7 days ago" } }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: "c1", toolName: "execute_nrql", output: { type: "text", value: long } }] },
+    { role: "user", content: "q2" },
+  ] as unknown as Parameters<typeof maskContext>[0];
+  const out = maskContext(messages, 3, new Map());
+  const text = JSON.stringify(out[2]);
+  assert.match(text, /query: SELECT count\(\*\) FROM Error SINCE 7 days ago/);
 });

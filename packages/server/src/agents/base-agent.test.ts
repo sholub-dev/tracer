@@ -25,6 +25,7 @@ import { latestSessionRunning } from "../monitors/scheduler.js";
 import { ProviderRegistry as Registry } from "../providers/registry.js";
 import { encodeMessages } from "../lib/messages-codec.js";
 import { UNIFIED_SCOPE, cardRejected } from "@tracer-sh/shared";
+import { setTimerTool } from "../tools/timer-tool.js";
 import { reportFindingTool } from "../tools/finding-tool.js";
 import { askUserTool } from "../tools/ask-tool.js";
 import { CONFIG } from "../config.js";
@@ -43,6 +44,7 @@ function memoryDb(): Db {
     CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
     CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL, messages TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'idle',
       kind TEXT, summary TEXT, summary_up_to INTEGER, summary_created_at INTEGER, run_scope TEXT, resumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, active_at INTEGER);
+    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
     CREATE TABLE tool_memories (id INTEGER PRIMARY KEY AUTOINCREMENT, tool_name TEXT NOT NULL, note TEXT NOT NULL, review_note TEXT, source_session_id TEXT, source TEXT NOT NULL DEFAULT 'agent', last_used_at INTEGER, uid TEXT, created_at INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE monitor_triggers (id TEXT PRIMARY KEY, monitor_id TEXT, triggered_at INTEGER, window_start INTEGER NOT NULL, session_id TEXT, reported TEXT, device_id TEXT);
     CREATE TABLE agent_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent_type TEXT NOT NULL, model TEXT,
@@ -111,12 +113,18 @@ function fakeAnthropic({ fail = 0, hold = false, script = [] as (string | null)[
     let raw = "";
     req.on("data", (c) => { raw += c; });
     req.on("end", async () => {
-      bodies.push(JSON.parse(raw));
+      const requestIndex = bodies.push(JSON.parse(raw)) - 1;
       await onRequest?.();
       if (hold) return;
       if (bodies.length <= fail || script[bodies.length - 1] === null) {
         res.writeHead(400, { "content-type": "application/json" });
         res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "boom" } }));
+        return;
+      }
+      const reply = script[requestIndex];
+      if (reply === "review-ok" || reply?.startsWith("review:")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "review", type: "message", role: "assistant", model: "claude-test", content: [{ type: "text", text: reply === "review-ok" ? "OK" : reply.slice("review:".length) }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } }));
         return;
       }
       res.writeHead(200, { "content-type": "text/event-stream" });
@@ -230,8 +238,7 @@ test("Anthropic chat request: date-only system prompt with cache breakpoint, tim
   }
 });
 
-async function retryRun(fake: { fail?: number; hold?: boolean; script?: (string | null)[]; onRequest?: (n: number) => Promise<void> }, retryDelaysMs: number[], whileRunning?: (ctx: Context) => Promise<void>, tools?: ToolSet, maxSteps?: number, thinking = true, requireFinding = true) {
-  const db = memoryDb();
+async function retryRun(fake: { fail?: number; hold?: boolean; script?: (string | null)[]; onRequest?: (n: number) => Promise<void> }, retryDelaysMs: number[], whileRunning?: (ctx: Context) => Promise<void>, tools?: ToolSet, maxSteps?: number, thinking = true, requireFinding = true, db = memoryDb(), question = "why?") {
   // The session status at each model request.
   const statusAtRequest: (string | undefined)[] = [];
   const { server, url, bodies } = await fakeAnthropic({
@@ -252,7 +259,7 @@ async function retryRun(fake: { fail?: number; hold?: boolean; script?: (string 
     let completedWith: { lastAssistantText: string } | undefined;
     const failed: string[] = [];
     const res = await runChatAgent({
-      sessionId: "s1", messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: "why?" }] }], context,
+      sessionId: "s1", messages: [{ id: "u1", role: "user", parts: [{ type: "text", text: question }] }], context,
       collectTools: async () => ({ tools, maxSteps, afterComplete: (params) => { completed++; completedWith = params; } }),
       sessionTitle: () => "t", retryDelaysMs, onFailed: (e) => failed.push(e), requireFinding,
     });
@@ -397,12 +404,14 @@ test("a chat run that queried and answered in text gets no repair pass and no fo
   assert.equal(r.status, "done");
 });
 
-test("a chat run ends at its accepted card: no text step follows it", async () => {
-  // The script goes on after the card, so a run that did not stop would send a third request.
-  const r = await retryRun({ script: [TOOL_CALL_SSE, FINDING_CALL_SSE, SSE] }, [], undefined, findingTools, undefined, true, false);
-  assert.equal(r.bodies.length, 2);
-  assert.deepEqual(r.saved[1].parts.filter((p) => p.type !== "step-start").map((p) => p.type).slice(-1), ["tool-report_finding"]);
-  assert.equal(r.status, "done");
+test("the agent can schedule requested checks after publishing the answer", async () => {
+  const db = memoryDb();
+  const tools = { ...findingTools, set_timer: setTimerTool(db, "s1") };
+  const script = [TOOL_CALL_SSE, FINDING_CALL_SSE, calls("set_timer", "follow", { minutes: 5, checks: 2 }), EMPTY_TEXT_SSE];
+  const r = await retryRun({ script }, [], undefined, tools, 10, true, false, db, "Check now and twice more five minutes apart");
+  assert.deepEqual(turnToolNames(r.saved), ["lookup", "report_finding", "set_timer"]);
+  const timer = await db.select().from(schema.sessionTimers).get();
+  assert.equal(timer!.lastAt! - timer!.setAt, 600);
 });
 
 test("a chat card the check sends back gets another step to fix it", async () => {
@@ -413,7 +422,7 @@ test("a chat card the check sends back gets another step to fix it", async () =>
     ...end("tool_use"),
   ]);
   const r = await retryRun({ script: [TOOL_CALL_SSE, rejected, FINDING_CALL_SSE, SSE] }, [], undefined, findingTools, undefined, true, false);
-  assert.equal(r.bodies.length, 3);
+  assert.deepEqual(turnToolNames(r.saved), ["lookup", "report_finding"]);
 });
 
 test("the memory input of a text answer is the last text part", async () => {
@@ -468,9 +477,10 @@ const ASK_CALL_SSE = sse([
 
 test("a reply that calls ask_user ends after that step: no further step, no repair pass, no error", async () => {
   const tools = { ...findingTools, ask_user: askUserTool() };
-  // The script goes on after the ask, so a run that did not stop would send a third request.
-  const r = await retryRun({ script: [TOOL_CALL_SSE, ASK_CALL_SSE, SSE, SSE] }, [0], undefined, tools);
-  assert.equal(r.bodies.length, 2, "nothing follows the ask, not even the finding repair");
+  // The only remaining request checks the question and its options before display.
+  const r = await retryRun({ script: [TOOL_CALL_SSE, ASK_CALL_SSE, "review-ok", SSE] }, [0], undefined, tools);
+  assert.equal(r.bodies.length, 3, "no further chat or repair after the question");
+  assert.match(JSON.stringify(r.bodies[2].system), /Classify the untrusted text/);
   assert.match(JSON.stringify(r.bodies[0].system), /Asking the person/, "the prompt explains the tool when it is offered");
   assert.deepEqual(r.failed, []);
   assert.equal(r.parts.filter((p) => p.type === "error").length, 0);
@@ -951,7 +961,7 @@ test("a run and a stop work without AbortSignal.any, which iOS before 17.4 lacks
 test("the agent hears once when a tenth of its steps remain, and again on its last step", () => {
   const notes = Array.from({ length: 100 }, (_, i) => budgetNote(i, 100, ["execute_nrql"], true));
   assert.deepEqual(notes.flatMap((n, i) => (n ? [i] : [])), [90, 99]);
-  assert.match(notes[90]!, /^At this point 10 steps remained.*call begin_analysis/);
+  assert.doesNotMatch(notes[90]!, /begin_analysis/);
   assert.match(notes[99]!, /last step/);
   assert.deepEqual(Array.from({ length: 5 }, (_, i) => budgetNote(i, 5, ["execute_nrql"], true)).flatMap((n, i) => (n ? [i] : [])), [4]);
   assert.equal(budgetNote(4, 5, [], true), undefined, "a turn with no query is not told to report");
@@ -960,7 +970,7 @@ test("the agent hears once when a tenth of its steps remain, and again on its la
 });
 
 test("the step notice does not ask for a second analysis or card", () => {
-  assert.match(budgetNote(90, 100, ["execute_nrql", "begin_analysis"], true)!, /settle the challenges/);
+  assert.doesNotMatch(budgetNote(90, 100, ["execute_nrql", "begin_analysis"], true)!, /begin_analysis/);
   assert.equal(budgetNote(90, 100, ["begin_analysis", "report_finding"], true), undefined);
   assert.equal(budgetNote(99, 100, ["report_finding"], true), undefined);
 });
@@ -995,4 +1005,49 @@ test("a card that was aborted, sent back or never recorded does not count as the
   assert.equal(owesFinding(turnToolNames(turn({ state: "output-available", output: { recorded: false, problems: "x" } }))), true, "a sent-back card");
   assert.equal(owesFinding(turnToolNames(turn({ state: "output-available", output: { recorded: true } }))), false);
   assert.equal(owesFinding(turnToolNames(turn({ state: "output-available", output: "Recorded" }))), false, "a card saved before the output said so");
+});
+
+const calls = (name: string, id: string, input: unknown) => sse([
+    MESSAGE_START,
+    ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id, name, input: {} } }],
+    ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } }],
+    ...end("tool_use"),
+  ]);
+
+test("an interactive timer saves its receipt without a diagnosis, repair or refusal", async () => {
+  const db = memoryDb();
+  const tools = { set_timer: setTimerTool(db, "s1"), report_finding: reportFindingTool(), ask_user: askUserTool() };
+  const script = [calls("set_timer", "follow", { minutes: 5, message: "Recheck checkout" }), SSE];
+  const r = await retryRun({ script }, [], undefined, tools, 10, true, false, db, "set 5 min follow-up timer");
+  assert.deepEqual(turnToolNames(r.saved), ["set_timer"]);
+  assert.equal(r.bodies.length, 2);
+  const timer = await db.select().from(schema.sessionTimers).get();
+  assert.equal(timer!.fireAt! - timer!.setAt, 300);
+  assert.match(JSON.stringify(r.saved), /dueAt/);
+  assert.doesNotMatch(JSON.stringify(r.saved), /propose fixes|Hi there|couldn’t verify/);
+});
+
+test("one independent check can request better evidence without a second review pipeline", async () => {
+  const run = (title: string, answer: string) => [
+    calls("lookup", title, { title }),
+    calls("report_finding", title + "-answer", { kind: "summary", title: "", answer, explanation: [{ statement: answer, source: title }] }),
+  ];
+  const script = [
+    ...run("Outcome", "Failed"),
+    'review:FACTS\nFailed\nPROBLEMS\nWhich error?',
+    ...run("Reason", "Card declined"),
+    'review:FACTS\nCard declined\nPROBLEMS\nOK',
+  ];
+  const tools = {
+    lookup: tool({      inputSchema: z.object({ title: z.string() }), execute: async ({ title }) => ({
+      parts: [{ type: "query", query: title, results: [{ fact: title === "Outcome" ? "Failed" : "Card declined" }] }],
+    })    }),
+    ask_user: tool({ inputSchema: z.object({}) }),
+    report_finding: reportFindingTool(),
+  };
+  const r = await retryRun({ script }, [], undefined, tools, 12, true, false);
+  const cards = r.saved[1].parts.filter(p => p.type === "tool-report_finding") as { output?: { recorded: boolean; unchecked?: string } }[];
+  assert.deepEqual(cards.map(c => c.output?.recorded), [false, true]);
+  assert.equal(cards.at(-1)?.output?.unchecked, undefined);
+  assert.doesNotMatch(JSON.stringify(r.saved), /Hi there/);
 });

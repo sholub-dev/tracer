@@ -3,11 +3,10 @@ import type { ProviderRegistry } from "../providers/registry.js";
 import type { AfterCompleteParams, ChatMode, MemoryInjection } from "@tracer-sh/shared";
 import { toolMemories } from "../db/schema.js";
 import { combineSets, memorySetFor } from "./memory-notes.js";
-import { applyStepBudget, buildNoProviderPrompt, buildUnifiedModePrompt } from "../lib/shared-prompts.js";
+import { applyStepBudget, buildUnifiedModePrompt } from "../lib/shared-prompts.js";
 import { injectMemories } from "../agents/chat/query-records.js";
-import { getJiraChatTools } from "../integrations/jira/tools.js";
-import { readSlackConfig } from "../integrations/slack.js";
-import { postSlackMessageTool, SLACK_PROMPT_FRAGMENT } from "./slack-tool.js";
+import { isDiagnosticRead } from "./diagnostic-reads.js";
+import { ANALYSIS_TOOL_NAME, beginAnalysisTool } from "./analysis-tool.js";
 import { DEFAULTS, SETTINGS_KEYS } from "../config.js";
 import { readAppSetting } from "../db/config-reader.js";
 import { errorLine } from "../lib/error-line.js";
@@ -30,9 +29,6 @@ export async function collectBaseTools(
   sessionId?: string,
   mode?: ChatMode,
   activeProvider?: string,
-  includeIntegrations = false,
-  /** A run of a monitor session that nobody watches (a firing, its re-run or a wake-up): it reads text an outsider can plant, so it gets no tool that writes outside Tracer. A wake-up of a normal chat session keeps its tools. */
-  unattended = false,
 ): Promise<BaseToolSetup> {
   const [memories, savedMaxSteps] = await Promise.all([
     db.select().from(toolMemories).all(),
@@ -44,7 +40,7 @@ export async function collectBaseTools(
   const systemPrompts: string[] = [];
   const maxSteps = savedMaxSteps ?? DEFAULTS.directModeMaxSteps;
   const afterCompleteCallbacks: Array<(params: AfterCompleteParams) => void> = [];
-  let connectedProviders = registry.getAllProviders().filter((p) => p.connected);
+  let connectedProviders = registry.getAllProviders().filter((p) => p.connected && ["newrelic", "posthog", "gcp"].includes(p.type));
 
   // Filter to active provider if specified (exclusive toggle)
   if (activeProvider) {
@@ -72,7 +68,12 @@ export async function collectBaseTools(
           db,
           mode,
         });
-        Object.assign(tools, kit.tools);
+        // A connected provider may also supply actions. New connectors
+        // must opt their actual read implementations into investigations.
+        for (const [name, value] of Object.entries(kit.tools)) {
+          if (name === ANALYSIS_TOOL_NAME) tools[name] = beginAnalysisTool;
+          else if (isDiagnosticRead(value)) tools[name] = value;
+        }
         promptFragments.push(...(kit.promptFragments ?? []));
         // Collect direct-mode fields from all providers
         if (kit.systemPrompt) systemPrompts.push(kit.systemPrompt);
@@ -83,38 +84,15 @@ export async function collectBaseTools(
     }
   }
 
-  // The scheduler adds the issue tools limited to the firing's own issues.
-  if (unattended) for (const name of ["ack_nr_issue", "close_nr_issue"]) delete tools[name];
-
   const providerFragmentCount = promptFragments.length;
   const hasProviderTools = Object.keys(tools).length > 0;
-
-  // Jira is a non-observability integration: when enabled (chat only — not the monitor
-  // builder) its tools are always-on, independent of the active-provider filter above, so they're
-  // available alongside whatever provider is selected.
-  const [jiraKit, slackConfig] = includeIntegrations
-    ? await Promise.all([getJiraChatTools(db, !unattended), unattended ? null : readSlackConfig(db)])
-    : [null, null];
-  if (jiraKit) {
-    Object.assign(tools, jiraKit.tools);
-    promptFragments.push(jiraKit.promptFragment);
-  }
-
-  if (slackConfig !== null) {
-    tools.post_slack_message = postSlackMessageTool(db);
-    promptFragments.push(SLACK_PROMPT_FRAGMENT);
-  }
-  const integrationFragments = promptFragments.slice(providerFragmentCount);
 
   // System prompt assembly:
   // - unified: ONE coherent prompt — shared intro/discipline/analysis once + each provider's
   //   role-less fragment (begin_analysis already comes from the merged direct tools).
   // - direct: a single connected provider supplies its own complete system prompt.
   let systemPrompt: string | undefined;
-  if (!hasProviderTools) {
-    // Without a provider tool the observability prompt would describe tools the run does not have.
-    if (integrationFragments.length > 0) systemPrompt = buildNoProviderPrompt(integrationFragments);
-  } else if (mode === "unified") {
+  if (hasProviderTools && mode === "unified") {
     systemPrompt = providerFragmentCount > 0
       ? injectMemories(
           buildUnifiedModePrompt(promptFragments, maxSteps),
@@ -127,10 +105,9 @@ export async function collectBaseTools(
           },
         )
       : undefined;
-  } else if (systemPrompts.length > 0) {
+  } else if (hasProviderTools && systemPrompts.length > 0) {
     // Provider prompts are built at load, before the setting is known.
     systemPrompt = applyStepBudget(systemPrompts.join("\n\n---\n\n"), maxSteps);
-    if (integrationFragments.length > 0) systemPrompt += "\n\n" + integrationFragments.join("\n\n");
   }
 
   // Chain afterComplete callbacks so all providers run their post-processing

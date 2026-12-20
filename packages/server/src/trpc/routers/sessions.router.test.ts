@@ -68,3 +68,21 @@ test("the session list carries a pending timer and none for a fired or missing o
   const byId = Object.fromEntries((await api.list()).map((s) => [s.id, s.timer]));
   assert.deepEqual(byId, { a: { fireAt: 200, setAt: 100 }, b: null, c: null });
 });
+
+test("cancelling or removing a chat request stops repeats without deleting one-shot timers", async () => {
+  const { db, api } = await caller();
+  const messages = encodeMessages([msg("question", "user"), { ...msg("reply", "assistant"), parts: [{ type: "tool-set_timer", state: "output-available", toolCallId: "t", input: {}, output: { dueAt: "12:00" } }] }]);
+  for (const id of ["cancel", "edit", "once"]) {
+    await db.insert(chatSessions).values({ id, title: id, messages, status: "idle" }).run();
+    await db.insert(sessionTimers).values({
+      sessionId: id, fireAt: 400, setAt: 100, note: "n",
+      ...(id === "once" ? {} : { repeatSeconds: 300, lastAt: 700 }),
+    }).run();
+  }
+  await api.cancelChecks({ id: "cancel" });
+  await api.cancelChecks({ id: "once" });
+  await api.truncateMessages({ id: "edit", keepCount: 2 });
+  assert.equal((await api.timer({ id: "edit" }))?.fireAt, 400);
+  await api.truncateMessages({ id: "edit", keepCount: 1 });
+  assert.deepEqual((await db.select().from(sessionTimers)).map(t => t.sessionId), ["once"]);
+});

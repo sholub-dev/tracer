@@ -151,30 +151,29 @@ export function SessionHeader({
       <div className={cn(COLUMN, "flex items-center gap-3 py-3")}>
         <PageSidebarButton />
         <div className="min-w-0 flex-1">
-          <h1 className="truncate text-lg font-semibold tracking-tight">
-            {title ? (
-              <button
-                key={title}
-                type="button"
-                onClick={onTitleClick}
-                className="max-w-full truncate rounded-sm text-left outline-none animate-title-in focus-visible:ring-3 focus-visible:ring-ring/50"
-              >
-                {title}
-              </button>
-            ) : (
-              <span className="invisible">Untitled</span>
+          <div className="flex min-h-7 items-center gap-2">
+            {title && (
+              <h1 className="min-w-0 text-lg font-semibold tracking-tight">
+                <button
+                  key={title}
+                  type="button"
+                  onClick={onTitleClick}
+                  className="block max-w-full truncate rounded-sm text-left outline-none animate-title-in focus-visible:ring-3 focus-visible:ring-ring/50"
+                >
+                  {title}
+                </button>
+              </h1>
             )}
-          </h1>
-          <p className="flex items-center gap-1.5 truncate text-xs text-muted-foreground">
-            <span className="truncate">{meta.join(" · ")}</span>
-            {cost && <span className="shrink-0 sm:hidden">· {cost}</span>}
             {streaming && (
-              <span className="flex shrink-0 items-center gap-1.5 text-primary">
-                <span aria-hidden="true">·</span>
-                <span role="status" aria-label="Running" className="size-1.5 animate-pulse-dot rounded-full bg-primary" />
-              </span>
+              <span role="status" aria-label="Running" className="size-1.5 shrink-0 animate-pulse-dot rounded-full bg-primary" />
             )}
-          </p>
+          </div>
+          {(meta.length > 0 || cost) && (
+            <p className={cn("flex items-center gap-1.5 truncate text-xs text-muted-foreground", !meta.length && "sm:hidden")}>
+              {meta.length > 0 && <span className="truncate">{meta.join(" · ")}</span>}
+              {cost && <span className="shrink-0 sm:hidden">{meta.length > 0 && "· "}{cost}</span>}
+            </p>
+          )}
         </div>
         {!readOnly && <MemoryBadge sessionId={chatId} streaming={streaming} onCostDataReady={onCostDataReady} />}
         {showPostMortem && (

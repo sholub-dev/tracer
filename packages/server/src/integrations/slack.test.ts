@@ -13,7 +13,7 @@ const summary = (s: Partial<AlertSummary>): AlertSummary => ({
 test("isSlackWebhook accepts only Slack webhook URLs", () => {
   assert.equal(isSlackWebhook("https://hooks.slack.com/services/T0/B0/x"), true);
   assert.equal(isSlackWebhook("http://hooks.slack.com/services/T0/B0/x"), false);
-  assert.equal(isSlackWebhook("https://hooks.slack.com.evil.io/services/x"), false);
+  assert.equal(isSlackWebhook("https://hooks.slack.com.example.test/services/x"), false);
 });
 
 test("postSlack refuses non-Slack URLs without a request", async () => {
@@ -23,14 +23,14 @@ test("postSlack refuses non-Slack URLs without a request", async () => {
 test("parseMentions maps IDs and specials, rejects names", () => {
   assert.deepEqual(parseMentions("U0123ABCD, @here S0999XYZ1"), { mentions: ["<@U0123ABCD>", "<!here>", "<!subteam^S0999XYZ1>"] });
   assert.deepEqual(parseMentions(""), { mentions: [] });
-  assert.ok("error" in parseMentions("@sholub"));
+  assert.ok("error" in parseMentions("@demo-user"));
 });
 
 test("verdictOf hides unknowns and shows no summary text without a report", () => {
   assert.deepEqual(
     verdictOf(summary({
       severity: "high", policy: "Errors", started: "unknown",
-      issues: [issue("`pay-api`", "/pay", "3 × Timeout", "unknown"), issue("unknown", "/cart", "1 × Timeout"), issue("n/a", "", "")],
+      issues: [issue("`demo-pay`", "/pay", "3 × Timeout", "unknown"), issue("unknown", "/cart", "1 × Timeout"), issue("n/a", "", "")],
     }), finding({ answer: "**DB** timeouts after the 1.2 deploy.", confidence: undefined })),
     {
       severity: "high",
@@ -39,7 +39,7 @@ test("verdictOf hides unknowns and shows no summary text without a report", () =
       verdict: "",
       confidence: "",
       facts: { policy: "Errors", started: "", status: "" },
-      issues: [["pay-api", "/pay", "3 × Timeout", ""], ["", "/cart", "1 × Timeout", ""]],
+      issues: [["demo-pay", "/pay", "3 × Timeout", ""], ["", "/cart", "1 × Timeout", ""]],
       evidence: [],
     },
   );
@@ -63,7 +63,7 @@ test("verdictOf takes the answer, verdict and confidence from a root-cause card 
 });
 
 test("verdictOf shows card facts only when the alert lists no issues", () => {
-  const card = finding({ verdict: "problem", explanation: [{ statement: "**50 of 50** held for jo.d@corp.com", source: "q" }, { statement: "b", source: "q" }, { statement: "c", source: "q" }, { statement: "d", source: "q" }] });
+  const card = finding({ verdict: "problem", explanation: [{ statement: "**50 of 50** held for jo.d@example.test", source: "q" }, { statement: "b", source: "q" }, { statement: "c", source: "q" }, { statement: "d", source: "q" }] });
   assert.deepEqual(verdictOf(summary({}), card).evidence, ["50 of 50 held for [email]", "b", "c"]);
   assert.deepEqual(verdictOf(summary({ issues: [issue("api", "/pay", "1 × Timeout")] }), card).evidence, []);
   assert.deepEqual(verdictOf(summary({}), finding({ kind: "summary", answer: "h", explanation: [{ statement: "p1", source: "q" }, { statement: "p2", source: "q" }] })).evidence, ["p1", "p2"]);
@@ -77,8 +77,8 @@ test("clip cuts at a word boundary and hard-cuts when there is no space", () => 
 
 test("redact masks personal data, keeps normal text", () => {
   assert.equal(
-    redact("jo.d+x@corp.com 123-45-6789 (415) 555-1234 order 1234567890 at 10:05 in svc-a v1.2"),
-    "[email] [ssn] [phone] order at 10:05 in svc-a v1.2",
+    redact("jo.d+x@example.test 000-12-3456 (202) 555-0100 order 1234567890 at 10:05 in demo-a v1.2"),
+    "[email] [ssn] [phone] order at 10:05 in demo-a v1.2",
   );
   assert.equal(
     redact("GET /api/orders/7?token=abc&x=1 by 3f2b1c9e-1a2b-4c3d-9e8f-0a1b2c3d4e5f"),
@@ -113,7 +113,7 @@ test("monitorAlert builds one compact section and a footer, escapes", () => {
     triggeredAt: 1_767_225_600,
     summary: summary({
       severity: "high", policy: "Errors", started: "10:02 UTC",
-      status: "stopped at 10:09 UTC", issues: [issue("pay-api", "/pay", "40 × Timeout", "Pay fails"), issue("none (background)", "/cart", "1 × <Err>", "none (background)")],
+      status: "stopped at 10:09 UTC", issues: [issue("demo-pay", "/pay", "40 × Timeout", "Pay fails"), issue("none (background)", "/cart", "1 × <Err>", "none (background)")],
     }),
     finding: finding({ answer: "Checkout is down & failing.", verdict: "problem", confidence: "confirmed" }),
     timeZone: "UTC",
@@ -123,7 +123,7 @@ test("monitorAlert builds one compact section and a footer, escapes", () => {
   assert.deepEqual(blocks, [
     { type: "section", text: { type: "mrkdwn", text: [
       text,
-      "• *pay-api* `/pay`: 40 × Timeout. Pay fails",
+      "• *demo-pay* `/pay`: 40 × Timeout. Pay fails",
       "• `/cart`: 1 × &lt;Err&gt;",
       "*Errors* · started 10:02 UTC · stopped at 10:09 UTC",
     ].join("\n") } },
@@ -179,12 +179,12 @@ test("monitorAlert stays under Slack's section limit", () => {
 });
 
 test("verdictOf redacts before clipping", () => {
-  const service = verdictOf(summary({ issues: [issue(`${"x".repeat(290)} jo.doe@corp.com`, "", "")] }), null).issues[0][0];
+  const service = verdictOf(summary({ issues: [issue(`${"x".repeat(290)} jo.doe@example.test`, "", "")] }), null).issues[0][0];
   assert.ok(service.endsWith("[email]"), service);
 });
 
 test("monitorAlert always keeps the Action line and skips mentions when no ping is needed", () => {
-  const alert = (ping?: boolean, action = "Acked and closed in New Relic: Errors on /pay <x> by jo@corp.com") => monitorAlert({
+  const alert = (ping?: boolean, action = "Acked and closed in New Relic: Errors on /pay <x> by jo@example.test") => monitorAlert({
     name: "m", triggeredAt: 0, timeZone: "UTC", mentions: "U0123ABCD", ping,
     summary: summary({ policy: "Errors", issues: [issue("api", "/pay", "1 × Timeout")] }),
     finding: finding({ kind: "summary", answer: "Noise." }),
@@ -203,7 +203,7 @@ test("monitorAlert always keeps the Action line and skips mentions when no ping 
 });
 
 test("triageUpdate states the alert and the action, with no reference to an earlier alert", () => {
-  const text = triageUpdate({ name: "Errors", action: "Acked and closed: x", ping: false, alert: "Apdex <0.95 for jane@x.com" }).text;
+  const text = triageUpdate({ name: "Errors", action: "Acked and closed: x", ping: false, alert: "Apdex <0.95 for jane@example.test" }).text;
   assert.equal(text, "*Errors*\nApdex &lt;0.95 for [email]\n*Action:* Acked and closed: x");
   assert.doesNotMatch(text, /follow-up on|earlier/);
   assert.equal(triageUpdate({ name: "Errors", action: "Closed in New Relic: High <rate>", ping: false, mentions: "U0123ABCD" }).text, "*Errors*\n*Action:* Closed in New Relic: High &lt;rate&gt;");
@@ -218,7 +218,7 @@ test("recheckUpdate is stateless, pings only when asked, and a report without Sl
 });
 
 test("redact removes bare domain links and keeps file names, decimals and sentences", () => {
-  assert.equal(redact("see nr.example.com/x/y?id=1 and docs.corp.io/a for details"), "see and for details");
+  assert.equal(redact("see nr.example.com/x/y?id=1 and docs.example.test/a for details"), "see and for details");
   assert.equal(redact("Edited app.ts and config.json, latency 1.5 on v1.2. Done.Next step"), "Edited app.ts and config.json, latency 1.5 on v1.2. Done.Next step");
   assert.equal(redact("route /api/users.list/1 and src/app.ts/x"), "route /api/users.list/1 and src/app.ts/x");
 });
@@ -262,7 +262,7 @@ test("redact stays fast on a long dotted string", () => {
 });
 
 test("redact removes secrets that are not links", () => {
-  const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+  const jwt = ["eyJ" + "a".repeat(12), "eyJ" + "b".repeat(12), "c".repeat(20)].join(".");
   assert.equal(redact("password=hunter2pass"), "password=[secret]");
   assert.equal(redact(`auth ${jwt} failed`), "auth [secret] failed");
   // Key-shaped fixtures are assembled at run time, so no scanner reads them as real keys.
@@ -275,10 +275,10 @@ test("redact removes secrets that are not links", () => {
 
 test("redact masks quoted, JSON and colon secrets, a Basic header and vendor keys", () => {
   assert.equal(redact('password="hunter2pass"'), 'password="[secret]"');
-  assert.equal(redact("api_key='abcd1234efgh'"), "api_key='[secret]'");
-  assert.equal(redact('{"token":"abcdef1234567890"}'), '{"token":"[secret]"}');
+  assert.equal(redact("api_key='test1234'"), "api_key='[secret]'");
+  assert.equal(redact(JSON.stringify({ token: "test" + "1".repeat(12) })), '{"token":"[secret]"}');
   assert.equal(redact("password: hunter2pass"), "password: [secret]");
-  assert.equal(redact("Authorization: Basic dXNlcjpodW50ZXIycGFzcw=="), "Authorization: Basic [secret]");
+  assert.equal(redact("Authorization: Basic " + Buffer.from("example:test").toString("base64")), "Authorization: Basic [secret]");
   assert.equal(redact(`key ${"ghp"}_abcdefghijklmnopqrstuvwxyz0123456789 and ${"AIza"}SyA1b2C3d4E5f6G7h8I9j0KlMnOpQrStUvWx leaked`), "key [secret] and [secret] leaked");
 });
 
@@ -295,9 +295,9 @@ test("a dismissed firing is one line with the monitor name and the redacted reas
 });
 
 test("redact removes links with an uppercase scheme and bare hosts with a query", () => {
-  assert.equal(redact("evil.com?d=secretdata"), "");
-  assert.equal(redact("see HTTPS://evil.com/x now"), "see now");
-  assert.equal(redact("open <HTTP://evil.com/x|the page> and <Https://evil.com>."), "open the page and.");
+  assert.equal(redact("evil.example?d=secretdata"), "");
+  assert.equal(redact("see HTTPS://evil.example/x now"), "see now");
+  assert.equal(redact("open <HTTP://evil.example/x|the page> and <Https://evil.example>."), "open the page and.");
 });
 
 test("redact keeps alert prose that looks like a secret or a host", () => {

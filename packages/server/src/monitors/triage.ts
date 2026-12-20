@@ -1,7 +1,7 @@
-import { and, countDistinct, eq, gte, inArray, isNotNull, isNull, lt, ne, or } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, lt, or } from "drizzle-orm";
 import { z } from "zod";
 import { tool, type Tool, type UIMessage } from "ai";
-import { substituteWindow, turnStart, unixNow } from "@tracer-sh/shared";
+import { containsAdvice, protectedText, substituteWindow, turnStart, unixNow } from "@tracer-sh/shared";
 import type { Context } from "../trpc/context.js";
 import type { Db } from "../db/driver.js";
 import { alertIssues, monitors, monitorTriggers, sessionTimers } from "../db/schema.js";
@@ -9,7 +9,6 @@ import { CONFIG, SETTINGS_KEYS } from "../config.js";
 import { readAppSetting } from "../db/config-reader.js";
 import { NewRelicProvider } from "../providers/newrelic/newrelic.provider.js";
 import type { AiIssue } from "../providers/newrelic/nerdgraph.client.js";
-import { buildIssueActionTool } from "../providers/newrelic/tools.js";
 import { clip, readSlackConfig, triageUpdate } from "../integrations/slack.js";
 import { hasPendingTimer } from "../tools/timer-tool.js";
 import { ALERT_DATA_RULE, ALERT_DATA_TAG, MONITOR_ROLE, reportAlertSummaryTool, SEVERITIES, SLACK_RULE, summaryInstruction } from "./alert-summary.js";
@@ -61,7 +60,7 @@ function newRelic(context: Context): NewRelicProvider | null {
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const titleOf = (i: AiIssue) => i.title?.[0] ?? i.issueId;
-export const conditionOf = (i: AiIssue) => i.conditionName?.[0] ?? "";
+const conditionOf = (i: AiIssue) => i.conditionName?.[0] ?? "";
 
 /** The firing's NR issues not handled by an earlier firing, split into open and already closed. */
 export async function findIssues(context: Context, monitor: Monitor, window: { start: number; end: number }): Promise<FoundIssues> {
@@ -110,24 +109,19 @@ type ListedIssue = { issueId: string; conditionName: string; title: string };
 // Condition names and titles come from New Relic and can hold planted text: one line each, inside the data block.
 const dataBlock = (lines: string[]) => fence(ALERT_DATA_TAG, lines.join("\n"));
 
-const issueList = (issues: ListedIssue[], closes: Map<string, number> = new Map()) =>
-  dataBlock(issues.map((i) => {
-    const n = closes.get(i.issueId) ?? 0;
-    const note = n > 0 ? ` | Tracer closed this condition ${n} time${n === 1 ? "" : "s"} on earlier firings in the last ${Math.round(CONFIG.triageLoopWindowSeconds / 3600)}h` : "";
-    return `- ${oneLine(i.issueId)}: ${oneLine(i.conditionName) || "unknown condition"} | ${oneLine(i.title)}${note}`;
-  }));
+const issueList = (issues: ListedIssue[]) =>
+  dataBlock(issues.map((i) => `- ${oneLine(i.issueId)}: ${oneLine(i.conditionName) || "unknown condition"} | ${oneLine(i.title)}`));
 
-// In the tool result too, so later chat turns can explain what the report did in New Relic.
-export const TRIAGE_EFFECT = "Alert triage is on: you act on these issues yourself. close_nr_issue acks and closes a stopped issue in New Relic, which closes its JSM alert. Tracer records what happened and reports it after the run. Ongoing or recurring: leave the issue open; set a timer only while the value is still changing, otherwise it is handed to a person and people are pinged. Unknown: leave it open; people are pinged.";
-const REPORT_INSTRUCTION = "for each issue id above that a query result up to now shows stopped (requests keep arriving and succeed, or the value is back to its normal level, since a time you name in reason; no requests at all is unknown, not stopped), call close_nr_issue alone in its own step: it acks first, then closes. Then call report_issue_status once with the severity and, for each issue id above, its status: stopped, ongoing, recurring or unknown. Without that result, use unknown and close nothing. An issue that keeps coming back after closes is usually recurring: decide from the data whether closing it again helps, and say why in the reason.";
+export const TRIAGE_EFFECT = "Report the measured issue state only. No changes to provider issues are available to the investigator.";
+const REPORT_INSTRUCTION = "call report_issue_status once with severity and the status of each issue. Use stopped only when a query shows sustained normal behavior with continuing exposure. Give the time in the reason. No requests leaves recovery unknown. For an ongoing or recurring issue give the evidence. An issue that keeps coming back after closes is usually recurring. Use unknown wherever the result is insufficient.";
 
-export function issuesPrompt(open: AiIssue[], closes: Map<string, number>): string[] {
+export function issuesPrompt(open: AiIssue[]): string[] {
   if (open.length === 0) return [];
   return [
     "",
     "New Relic issues of this firing that are still open:",
-    issueList(open.map((i) => ({ issueId: i.issueId, conditionName: conditionOf(i), title: titleOf(i) })), closes),
-    `After report_finding, ${REPORT_INSTRUCTION} Base it on the data up to now. Make the calls in this order: report_finding, then the close calls, then report_issue_status alone in its own step, then report_alert_summary alone in its own step. Close nothing before report_finding.`,
+    issueList(open.map((i) => ({ issueId: i.issueId, conditionName: conditionOf(i), title: titleOf(i) }))),
+    `After report_finding, ${REPORT_INSTRUCTION} Base it on the data up to now. Make the calls in this order: report_finding, then report_issue_status alone in its own step, then report_alert_summary alone in its own step.`,
   ];
 }
 
@@ -141,7 +135,7 @@ export function closedCheckPrompt(found: FoundIssues | null, slack: boolean): st
     : [];
   return [
     "",
-    "First check that this alert is still open. Query NrAiIncident for this firing's incidents up to now, with latest(event) FACET incidentId and the monitor query's filters. An incident whose latest event is 'close' is closed: a person resolved it, or another Tracer device handled it.",
+    "First check that this alert is still open. Query NrAiIncident for this firing's incidents up to now, with latest(event) FACET incidentId and the monitor query's filters. A latest event of 'close' shows closure. It does not identify who closed it or prove recovery.",
     ...known,
     `If every incident of this firing is closed, call dismiss_alert alone with the result that shows it, then report_finding with that result, then stop: no investigation, no report_alert_summary${slack ? "; Slack gets one short line with your reason" : ""}. If any incident is still open, or the data does not show its state, investigate. A closed incident is not the end of the problem: when a result in this turn shows the alerted value back over its limit after the close, do not dismiss; investigate it as an open firing.`,
   ];
@@ -151,7 +145,7 @@ type IssueReport = { severity: (typeof SEVERITIES)[number]; issues: { issueId: s
 
 export function reportIssueStatusTool(db: Db, allowedIds: string[], sessionId: string): Tool<IssueReport, { error: string } | { recorded: number; next: string }> {
   return tool({
-    description: `Report the severity and the status of each New Relic issue listed in the prompt. ${TRIAGE_EFFECT} Call it once, alone in its step, right after report_finding and your close calls. It only records the report.`,
+    description: `Report the severity and the status of each New Relic issue listed in the prompt. ${TRIAGE_EFFECT} Call it once, alone in its step, right after report_finding. It only records the report.`,
     inputSchema: z.object({
       severity: z.enum(SEVERITIES),
       issues: z.array(z.object({
@@ -160,7 +154,11 @@ export function reportIssueStatusTool(db: Db, allowedIds: string[], sessionId: s
         reason: z.string().describe("Why this status, at most 12 words, with the key number, e.g. \"Value back to its level before the spike since 13:58\". For stopped, name the result and the time of the last error. No customer data. " + SLACK_RULE),
       })),
     }),
-    execute: async ({ severity, issues }) => {
+    execute: async ({ severity, issues }, options) => {
+      if (options.abortSignal?.aborted || containsAdvice(issues) || protectedText(JSON.stringify(issues)))
+        return { error: "Issue reports require diagnostic facts without sensitive values." };
+      if (!issues.length || issues.length !== new Set(issues.map(i => i.issueId)).size || issues.length !== new Set(allowedIds).size)
+        return { error: "Report every listed issue exactly once." };
       const allowed = new Set(allowedIds);
       const rejected = issues.filter((i) => !allowed.has(i.issueId)).map((i) => i.issueId);
       if (rejected.length > 0) return { error: `Not issues of this firing: ${rejected.join(", ")}. Use only the listed issue ids.` };
@@ -169,29 +167,27 @@ export function reportIssueStatusTool(db: Db, allowedIds: string[], sessionId: s
         await db.update(alertIssues).set({ severity, verdict: i.status, reason: clip(i.reason.trim().replace(/[.\s]+$/, ""), REASON_MAX_CHARS), updatedAt: now })
           .where(and(eq(alertIssues.issueId, i.issueId), eq(alertIssues.sessionId, sessionId))).run();
       }
-      return { recorded: issues.length, next: "Tracer reports these statuses and your closes after the run." };
+      return { recorded: issues.length, next: "Tracer reports these statuses after the run." };
     },
   });
 }
 
 export interface DecideInput {
   verdict: IssueStatus;
-  /** New Relic shows the issue closed although the agent did not close it. */
+  /** New Relic reports the issue as closed. */
   nrClosed: boolean;
   watchExpired: boolean;
   hasFollowUp: boolean;
   recheck: boolean;
-  /** The error of the agent's last failed close. */
-  closeError?: string | null;
 }
 
 type Decision = { outcome: "watching" | "nr_closed" | "left_open"; ping: boolean; reason?: string };
 
-/** What happens to an issue the agent did not close. */
+/** Decide whether to keep watching the issue and notify the user. */
 export function decide(i: DecideInput): Decision {
   if (i.nrClosed) return { outcome: "nr_closed", ping: false };
   if (i.verdict === "unknown") return { outcome: "left_open", ping: true, reason: "status unknown" };
-  if (i.verdict === "stopped") return { outcome: "left_open", ping: true, reason: i.closeError ? "close failed" : "not closed" };
+  if (i.verdict === "stopped") return { outcome: "left_open", ping: true, reason: "signal stopped" };
   if (i.watchExpired) return { outcome: "left_open", ping: true, reason: "still ongoing after 24h" };
   if (!i.hasFollowUp) return { outcome: "left_open", ping: true, reason: "no re-check set" };
   return { outcome: "watching", ping: !i.recheck };
@@ -211,21 +207,6 @@ function actionLine(state: string, title: string, reason?: string, why?: string 
   return `${single ? label : `${label}: ${clip(title, TITLE_MAX_CHARS)}`}${state === "closed" && why ? `. Why: ${why}` : ""}`;
 }
 
-/** Per issue id: how often Tracer closed its condition on earlier firings of the monitor within the loop window. Counts earlier firings, not sibling issues of this one. */
-export async function closeCounts(db: Db, monitorId: string, sessionId: string, issues: { issueId: string; conditionName: string }[]): Promise<Map<string, number>> {
-  if (issues.length === 0) return new Map();
-  const now = unixNow();
-  const rows = await db.select({ name: alertIssues.conditionName, n: countDistinct(alertIssues.sessionId) }).from(alertIssues).where(and(
-    eq(alertIssues.monitorId, monitorId),
-    inArray(alertIssues.conditionName, issues.map((i) => i.conditionName)),
-    eq(alertIssues.state, "closed"),
-    gte(alertIssues.updatedAt, now - CONFIG.triageLoopWindowSeconds),
-    ne(alertIssues.sessionId, sessionId),
-  )).groupBy(alertIssues.conditionName).all();
-  const counts = new Map(rows.map((r) => [r.name, r.n]));
-  return new Map(issues.map((i) => [i.issueId, counts.get(i.conditionName) ?? 0]));
-}
-
 type FreshStates = Map<string, AiIssue> | null;
 
 async function freshStates(context: Context, rows: IssueRow[]): Promise<FreshStates> {
@@ -243,47 +224,12 @@ async function freshStates(context: Context, rows: IssueRow[]): Promise<FreshSta
   }
 }
 
-/** The New Relic state of every issue of the session, read once for the triage and the ack after its run. */
+/** The New Relic state of every issue of the session, read once for the triage after its run. */
 export async function sessionStates(context: Context, sessionId: string): Promise<FreshStates> {
   return freshStates(context, await context.db.select().from(alertIssues).where(eq(alertIssues.sessionId, sessionId)).all());
 }
 
-// Ack first so New Relic and JSM record it as handled, then close; a failed ack does not block the close.
-async function ackThenClose(nr: NewRelicProvider, issueId: string): Promise<{ ok: true } | { error: string }> {
-  const ack = await nr.ackIssue(issueId);
-  if ("error" in ack) console.warn(`[triage] ack of ${issueId} failed:`, ack.error);
-  return nr.resolveIssue(issueId);
-}
-
-/** ack_nr_issue and close_nr_issue for a monitor run, limited to the issues of this firing; none when New Relic is not connected. */
-export function monitorIssueTools(context: Context, issueIds: string[], sessionId: string): Record<string, Tool> {
-  const nr = newRelic(context);
-  if (!nr || issueIds.length === 0) return {};
-  const allowed = new Set(issueIds);
-  const guard = async (id: string, run: () => Promise<{ ok: true } | { error: string }>) => {
-    if (!allowed.has(id)) return { error: `Not an issue of this firing: ${id}. Allowed issue ids: ${issueIds.join(", ")}.` };
-    // The Settings switch can turn off between the firing and a Retry or follow-up.
-    if (!await triageEnabled(context.db)) return { error: "Alert triage is turned off in Settings. Leave the issue open." };
-    return run();
-  };
-  return {
-    ack_nr_issue: buildIssueActionTool(
-      "Acknowledge a New Relic issue of this firing. For a stopped issue use close_nr_issue, which acks too.",
-      (id) => guard(id, () => nr.ackIssue(id)),
-    ),
-    close_nr_issue: buildIssueActionTool(
-      "Ack and close a New Relic issue of this firing. Close an issue only when a query result up to now shows it stopped. Never close other issues.",
-      (id) => guard(id, async () => {
-        const result = await ackThenClose(nr, id);
-        const fields = "error" in result ? { lastError: result.error } : { state: "closed", lastError: null };
-        await context.db.update(alertIssues).set({ ...fields, updatedAt: unixNow() }).where(and(eq(alertIssues.issueId, id), eq(alertIssues.sessionId, sessionId))).run();
-        return result;
-      }),
-    ),
-  };
-}
-
-/** Records what happened to the session's issues (the agent acts itself); returns the Slack action and whether to ping. `ids` limits a re-check to the issues it covered; `known` are the New Relic states when the caller read them. */
+/** Records what happened to the session's issues; returns the Slack action and whether to ping. `ids` limits a re-check to the issues it covered; `known` are the New Relic states when the caller read them. */
 export async function applyTriage(context: Context, sessionId: string, recheck: boolean, ids?: string[], known?: FreshStates): Promise<Triage | null> {
   const { db } = context;
   const states = recheck ? ["pending"] : ["pending", "nr_closed", "closed"];
@@ -315,7 +261,6 @@ export async function applyTriage(context: Context, sessionId: string, recheck: 
         watchExpired: row.watchUntil !== null && now >= row.watchUntil,
         hasFollowUp: followUp,
         recheck,
-        closeError: row.lastError,
       });
     const watching = d.outcome === "watching";
     await db.update(alertIssues).set({
@@ -356,21 +301,6 @@ export async function triageAfterRun(context: Context, sessionId: string, found:
   } catch (err) {
     console.error("[triage] failed:", errorText(err));
     return { action: "Triage failed", ping: true };
-  }
-}
-
-/** Acks the issues of `states` still open and unacked in New Relic, so another Tracer app skips them. Never throws. */
-export async function ackRemaining(context: Context, states: FreshStates): Promise<void> {
-  try {
-    const nr = newRelic(context);
-    if (!nr || !await triageEnabled(context.db)) return;
-    for (const issue of states?.values() ?? []) {
-      if (issue.state === "CLOSED" || issue.acknowledgedAt) continue;
-      const ack = await nr.ackIssue(issue.issueId);
-      if ("error" in ack) console.warn(`[triage] ack of ${issue.issueId} failed:`, ack.error);
-    }
-  } catch (err) {
-    console.warn("[triage] ack failed:", errorText(err));
   }
 }
 
@@ -448,10 +378,10 @@ async function watchedIssues(context: Context, sessionId: string): Promise<Watch
     lines: [
       "",
       "New Relic issues still being followed up:",
-      issueList(active, await closeCounts(db, rows[0].monitorId, sessionId, active)),
+      issueList(active),
       `Look at the whole episode up to now. Then ${REPORT_INSTRUCTION}`,
     ],
-    tools: { report_issue_status: reportIssueStatusTool(db, activeIds, sessionId), ...monitorIssueTools(context, activeIds, sessionId) },
+    tools: { report_issue_status: reportIssueStatusTool(db, activeIds, sessionId) },
     triage: () => applyTriage(context, sessionId, true, activeIds),
     revert: () => setRows(db, active, { state: "watching" }),
   };

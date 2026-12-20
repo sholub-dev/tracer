@@ -1,15 +1,17 @@
 ---
 name: tracer
-description: Drive the local Tracer observability agent from the CLI to investigate incidents and query providers (New Relic, GCP, PostHog), returning only the final analysis. Use when the user asks to "ask Tracer", "investigate with Tracer", "run a Tracer analysis", or wants a root-cause / error-rate / latency / logs investigation across their observability stack, and to follow up on a prior Tracer session.
+description: Drive the local Tracer observability agent from the CLI, in two modes. Investigate mode runs an investigation across providers (New Relic, GCP, PostHog) and returns only the final analysis. Direct mode runs an NRQL or HogQL query and returns result rows with no model. Use direct mode when the query is known; use investigate mode when the question is open. Use when the user asks to "ask Tracer", "investigate with Tracer", "run a Tracer analysis", or wants a root-cause / error-rate / latency / logs investigation across their observability stack, and to follow up on a prior Tracer session.
 ---
 
 # Tracer CLI
 
 ## Purpose
 
-Tracer is a local-first AI observability agent. `tracer-sh analyze` runs an
-investigation to completion on the running local Tracer server and returns only
-the final analysis, plus a session id you can pass back to continue it.
+Tracer is a local-first AI observability agent. `tracer-sh analyze` has two modes.
+`investigate` (default) runs an investigation to completion on the running local
+Tracer server and returns only the final analysis, plus a session id you can pass
+back to continue it. `direct` runs one exact query on one provider and returns
+the connector's result rows, with no model and no session.
 
 ## Prerequisites
 
@@ -17,8 +19,7 @@ the final analysis, plus a session id you can pass back to continue it.
 - The Tracer server running locally (default `http://127.0.0.1:3579`; override
   with `TRACER_HOST` / `TRACER_PORT`). Health check:
   `curl -s 127.0.0.1:3579/health` returns `{"status":"ok"}`.
-- An LLM key configured in Tracer's Settings, and data providers connected for
-  real queries.
+- A connected data provider. Investigate mode also needs an LLM key in Settings.
 - The CLI: `tracer-sh` if installed globally (`npm i -g tracer-sh`), otherwise
   `node bin/tracer.mjs analyze ...` from a Tracer checkout. `analyze` only makes
   an HTTP call; it never starts the server.
@@ -28,7 +29,7 @@ the final analysis, plus a session id you can pass back to continue it.
 ## Command
 
 ```
-tracer-sh analyze "<message>" [--session <id>] [--provider <name>] [--json]
+tracer-sh analyze "<message>" [--mode investigate|direct] [--session <id>] [--provider <name>] [--json]
 ```
 
 - `<message>` (required): the question for the agent.
@@ -36,8 +37,14 @@ tracer-sh analyze "<message>" [--session <id>] [--provider <name>] [--json]
   Omit to start a new one.
 - `-p, --provider <name>`: scope to one provider (`newrelic`, `gcp`, `posthog`).
   Omit for unified mode across all connected providers.
-- `--json`: print the full envelope `{ sessionId, status, analysis, queries,
-  usage, model }`. Avoid by default: `queries` holds the full raw rows and can
+- `-m, --mode <investigate|direct>`: `investigate` (default) lets the agent
+  investigate the question. `direct` runs `<message>` as the provider's own
+  query (NRQL or HogQL) with no model and prints JSON result rows. Use
+  investigate mode for Google Cloud. Direct mode needs `--provider`
+  when more than one provider is connected, takes no `--session`, and creates no
+  session. Use it when you already know the query.
+- `--json`: print the investigation envelope `{ sessionId, status, analysis, review, queries,
+  usage, model }` or the direct query envelope shown below. Avoid by default: `queries` holds the full raw rows and can
   be very large. Use it only when you need the rows programmatically.
 
 Default mode (no `--json`): stdout is just the `analysis` prose, and the line
@@ -73,4 +80,8 @@ tracer-sh analyze "Why did checkout error rate spike after 14:00 UTC?"
 tracer-sh analyze "Top 5 slowest GCP Cloud Run requests right now." --provider gcp
 tracer-sh analyze "Correlate that spike with recent deploys." --session <id>
 tracer-sh analyze "Return the raw error counts per minute." --json
+tracer-sh analyze "SELECT count(*) FROM Transaction FACET appName SINCE 1 hour ago" --mode direct --provider newrelic
 ```
+
+HTTP: `POST /api/v1/analyze` with `{ "message": "<query>", "mode": "direct", "provider": "newrelic" }`
+returns `{ "status": "done", "mode": "direct", "provider": "newrelic", "result": ... }`.

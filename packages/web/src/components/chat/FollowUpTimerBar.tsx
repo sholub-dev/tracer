@@ -21,9 +21,11 @@ export function ShrinkingBar({ fireAt, setAt }: { fireAt: number; setAt: number 
 
 /** The session's pending follow-up timer, live. */
 export function FollowUpTimerBar({ sessionId }: { sessionId: string }) {
+  const utils = trpc.useUtils();
+  const cancel = trpc.sessions.cancelChecks.useMutation({ onSuccess: () => utils.sessions.timer.invalidate({ id: sessionId }) });
   const { data: timer } = trpc.sessions.timer.useQuery({ id: sessionId });
   const [now, setNow] = useState(unixNow);
-  const left = timer ? Math.max(0, timer.fireAt - now) : 0;
+  const left = timer ? Math.max(0, timer.fireAt - Math.max(now, timer.setAt)) : 0;
   const ticking = !!timer && left > 0;
   useEffect(() => {
     if (!ticking) return;
@@ -49,6 +51,7 @@ export function FollowUpTimerBar({ sessionId }: { sessionId: string }) {
         </TooltipTrigger>
         <TooltipContent side="top" align="start">{timer.note}</TooltipContent>
       </Tooltip>
+      {timer.repeat && <button type="button" className="shrink-0 hover:underline" disabled={cancel.isPending} onClick={() => cancel.mutate({ id: sessionId })}>Cancel checks</button>}
       <span className="h-1 min-w-12 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
         <ShrinkingBar key={timer.fireAt} fireAt={timer.fireAt} setAt={timer.setAt} />
       </span>

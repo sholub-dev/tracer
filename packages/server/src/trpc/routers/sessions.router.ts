@@ -1,6 +1,7 @@
+import { clientMessages } from "../../lib/public-messages.js";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { eq, desc, notLike, and, ne, sql } from "drizzle-orm";
+import { eq, isNotNull, desc, notLike, and, ne, sql } from "drizzle-orm";
 import type { UIMessage } from "ai";
 import {
   SESSION_PREFIX,
@@ -16,7 +17,10 @@ import { runInTransaction } from "../../db/driver.js";
 import { chatSessions, agentRuns, monitorTriggers, sessionTimers } from "../../db/schema.js";
 import { generateSessionSummary } from "../../agents/utility/summary.js";
 import { sessionChanged, sessionChanges } from "../../lib/session-events.js";
-import { decodeMessages, decodeMessagesJson, encodeMessages } from "../../lib/messages-codec.js";
+import { decodeMessages, encodeMessages } from "../../lib/messages-codec.js";
+
+const recurringChecks = (id: string) =>
+  and(eq(sessionTimers.sessionId, id), isNotNull(sessionTimers.repeatSeconds));
 
 // The provider entries label the rows the removed provider sub-agents wrote.
 const AGENT_TYPE_LABELS: Record<string, string> = {
@@ -81,7 +85,7 @@ export const sessionsRouter = router({
       if (!row) return null;
       // Raw JSON string: superjson-walking a large message tree blocks the event loop; the client parses it.
       return {
-        id: row.id, title: row.title, status: row.status, kind: row.kind, messagesJson: decodeMessagesJson(row.messages), updatedAt: row.updatedAt,
+        id: row.id, title: row.title, status: row.status, kind: row.kind, messagesJson: JSON.stringify(clientMessages(decodeMessages(row.messages))), updatedAt: row.updatedAt,
         summary: row.summary, summaryUpTo: row.summaryUpTo, summaryCreatedAt: row.summaryCreatedAt,
       };
     }),
@@ -90,9 +94,16 @@ export const sessionsRouter = router({
   timer: publicProcedure
     .input(z.object({ id: z.string() }))
     .query(async ({ ctx, input }) => {
-      const row = await ctx.db.select({ fireAt: sessionTimers.fireAt, setAt: sessionTimers.setAt, note: sessionTimers.note })
+      const row = await ctx.db.select({ fireAt: sessionTimers.fireAt, setAt: sessionTimers.setAt, note: sessionTimers.note, repeat: sessionTimers.repeatSeconds })
         .from(sessionTimers).where(eq(sessionTimers.sessionId, input.id)).get();
-      return row?.fireAt ? { fireAt: row.fireAt, setAt: row.setAt, note: row.note } : null;
+      return row?.fireAt ? { fireAt: row.fireAt, setAt: row.setAt, note: row.note, ...(row.repeat && { repeat: row.repeat }) } : null;
+    }),
+
+  cancelChecks: publicProcedure
+    .input(z.object({ id: z.string() }))
+    .mutation(async ({ ctx, input }) => {
+      await ctx.db.delete(sessionTimers).where(recurringChecks(input.id)).run();
+      sessionChanged(input.id);
     }),
 
   getCost: publicProcedure
@@ -177,6 +188,9 @@ export const sessionsRouter = router({
         throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Session messages are corrupted" });
       }
       const truncated = messages.slice(0, input.keepCount);
+      const removedCheck = (messages.slice(input.keepCount) as UIMessage[]).some(
+        m => m.parts.some(p => p.type === "tool-set_timer" && p.state === "output-available"),
+      );
 
       // A summary whose source prefix was truncated into no longer maps to the
       // history — clear it so full context is used again. A kept analysis
@@ -202,6 +216,7 @@ export const sessionsRouter = router({
         })
         .where(eq(chatSessions.id, input.id))
         .run();
+      if (removedCheck) await ctx.db.delete(sessionTimers).where(recurringChecks(input.id)).run();
       sessionChanged(input.id);
       return { success: true, summaryCleared: summaryStale };
     }),

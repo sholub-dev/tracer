@@ -1,3 +1,4 @@
+import { diagnosticRead } from "../../tools/diagnostic-reads.js";
 /**
  * New Relic tool factories: the execute_nrql tool, the issue tools and the direct-mode kit.
  */
@@ -6,12 +7,13 @@ import { z } from "zod";
 import { tool, type Tool } from "ai";
 import type { NewRelicProvider } from "./newrelic.provider.js";
 import type { AiIssue } from "./nerdgraph.client.js";
-import { formatTimestamps, type ChatToolMemoryContext } from "@tracer-sh/shared";
+import { mislabeledTransactionCount, formatTimestamps, type ChatToolMemoryContext } from "@tracer-sh/shared";
 import type { ProviderQuery } from "../../agents/chat/query-records.js";
 import type { Db } from "../../db/driver.js";
 import { getTimezone } from "../../lib/current-context.js";
 import { toolModelOutput, buildDirectTools, queryTool, type DirectTools } from "../../tools/provider-tool-helpers.js";
 import { withFixHint } from "./nrql-errors.js";
+import { movement } from "./movement.js";
 import { formatNrqlCsv, parseFacetNames, stripStrings } from "./nrql-formatter.js";
 import { directModeSystemPrompt } from "./prompts.js";
 
@@ -74,13 +76,15 @@ function buildExecuteNrqlTool(
   db?: Db,
 ) {
   const ran = new Set<string>();
-  return queryTool({
-    description: "Execute a NRQL query against New Relic.",
-    queryDescription: "The NRQL query to execute. Alias every selected value and facet with AS '<plain name>' (a person reads the column names).",
+  return diagnosticRead(queryTool({
+    description: "Query New Relic. Exact appName filters separate environments. Paired FACET comparisons show changes by group. For latency, duration, databaseDuration and externalDuration can cover different populations and overlap. Compare components within the affected operation and check sample counts.",
+    queryDescription: "The NRQL query to execute. Alias aggregate values with AS '<plain name>'. For Transaction use count(*) AS 'Requests' and filter(count(*), WHERE error IS TRUE) AS 'Errors'. Put grouped fields ONLY in FACET, never also in SELECT. Example: SELECT count(*) AS 'Failures' FROM Transaction WHERE error IS TRUE FACET request.uri, httpResponseCode, userAgentName LIMIT MAX",
     collectedQueries,
     errorMessage: (err, query) => withFixHint(err instanceof Error ? err.message : String(err), query),
     run: async (query, signal) => {
       const timezone = await getTimezone(db);
+      if (mislabeledTransactionCount(query))
+        throw new Error("The column labelled as errors counts all transactions. Count requests and filtered errors separately. A WHERE inside percentage() only filters that percentage.");
       const sent = withTimezone(query, timezone);
       const { rows, futureRemoved, window, messages } = await provider.executeNrql(sent, signal);
       const key = query.trim().replace(/\s+/g, " ");
@@ -98,14 +102,15 @@ function buildExecuteNrqlTool(
         : formatNrqlCsv(formatted, query);
       const notes = [
         window ? `Window: ${localTime(window.begin, timezone)} to ${localTime(window.end, timezone)}` : lacksSince(query) ? "No SINCE: NRQL used the last 60 minutes." : "",
+        window && window.end >= Date.now() ? "This window is still open. Its latest rows and counts are provisional." : "",
         ...messages.map((m) => `New Relic: ${m}`),
         rows.length === 0 && !emptyByFuture ? await emptyFacetNote(provider, sent) : "",
         aliasNote(query),
         repeated ? "You ran this exact query earlier in this reply; the result is above." : "",
       ].filter(Boolean);
-      return { rows, analysis: [csv, ...notes].join("\n") };
+      return { rows, ...(window && { window }), analysis: [...(/\bCOMPARE WITH\b/i.test(query) ? [movement(rows)] : []), csv, ...notes].filter(Boolean).join("\n") };
     },
-  });
+  }), "nrql");
 }
 
 const AGGREGATE = /\b[a-z]+\s*\(/i;
@@ -131,15 +136,17 @@ function timeFields(i: AiIssue, timezone: string): Record<string, string> {
 
 function buildListIssuesTool(provider: NewRelicProvider, db?: Db) {
   return tool({
-    description: "List New Relic alert issues with their state, title, condition, priority, entities, times and incident ids. It covers only the last sinceHours hours (default 6, or 30 days when issueIds is given), not all time. Pass a larger sinceHours to look further back. The result has truncated: true when more issues exist than were read.",
+    description: "Read current New Relic issue states, conditions, priority, entities, times and incident IDs. This account-wide lookup can be slow. Narrow by issue or condition ID when available. entityName filters the returned page locally. Use transaction metrics for service health. Cite matching issue rows for current state. Opening events alone cannot establish current state.",
     inputSchema: z.object({
+      title: z.string().trim().min(1).describe("Unique, concise title for this lookup. Cite this title in the answer."),
+      entityName: z.string().trim().min(1).optional().describe("Exact entity name, including environment. Only issues listing this entity will be returned. A missing match cannot rule out alerts."),
       states: z.array(z.enum(ISSUE_STATES)).optional().describe("Keep only these states. Omit for all states."),
       issueIds: z.array(z.string()).optional().describe("Only these issue ids"),
       policyIds: z.array(z.number()).optional().describe("Only issues of these alert policy ids"),
       conditionIds: z.array(z.number()).optional().describe("Only issues of these alert condition ids"),
       sinceHours: z.number().positive().optional().describe(`How far back to look, in hours. Default ${ISSUE_LOOKBACK_HOURS}, or ${ISSUE_ID_LOOKBACK_HOURS} when issueIds is given.`),
     }),
-    execute: async ({ states, issueIds, policyIds, conditionIds, sinceHours }) => {
+    execute: async ({ states, issueIds, policyIds, conditionIds, sinceHours, entityName }) => {
       try {
         const timezone = await getTimezone(db);
         const filter = {
@@ -152,7 +159,8 @@ function buildListIssuesTool(provider: NewRelicProvider, db?: Db) {
         const hours = sinceHours ?? (issueIds?.length ? ISSUE_ID_LOOKBACK_HOURS : ISSUE_LOOKBACK_HOURS);
         const { issues, truncated } = await provider.aiIssuesPage(filter, now - hours * 3_600_000, now);
         const open = (i: AiIssue) => (i.state === "ACTIVATED" || i.state === "CREATED" ? 0 : 1);
-        const sorted = [...issues].sort((a, b) => open(a) - open(b) || (b.activatedAt ?? b.createdAt ?? 0) - (a.activatedAt ?? a.createdAt ?? 0));
+        const matches = entityName ? issues.filter(issue => issue.entityNames?.includes(entityName)) : [...issues];
+        const sorted = matches.sort((a, b) => open(a) - open(b) || (b.activatedAt ?? b.createdAt ?? 0) - (a.activatedAt ?? a.createdAt ?? 0));
         return {
           issues: sorted.map((i) => {
             const titles = [...new Set(i.title ?? [])];
@@ -169,6 +177,7 @@ function buildListIssuesTool(provider: NewRelicProvider, db?: Db) {
               ...(i.acknowledgedBy ? { acknowledgedBy: i.acknowledgedBy } : {}),
             };
           }),
+          ...(entityName && { entityName }),
           sinceHours: hours,
           truncated,
         };
@@ -179,33 +188,15 @@ function buildListIssuesTool(provider: NewRelicProvider, db?: Db) {
     // The model reads a table under the result cap; the UI keeps the full rows.
     toModelOutput: ({ output }) => {
       if (!output || !("issues" in output) || !output.issues) return toolModelOutput(output);
-      const table = output.issues.length ? formatNrqlCsv(output.issues) : "No issues.";
-      const notes = [`Covers the last ${output.sinceHours} hours. Open issues first, newest first.`, output.truncated ? "More issues exist than were read: narrow the states, ids or sinceHours." : ""];
+      const table = output.issues.length ? formatNrqlCsv(output.issues) : output.entityName ? "No explicit entity matches in the returned page." : "No issues.";
+      const notes = [output.entityName ? `Only explicit matches for ${output.entityName}. Issues without this entity label are excluded. Do not infer absence of alerts.` : "", `Covers the last ${output.sinceHours} hours. Open issues first, newest first.`, output.truncated ? "More issues exist than were read: narrow the states, ids or sinceHours." : ""];
       return toolModelOutput({ analysis: [table, ...notes].filter(Boolean).join("\n") });
     },
   });
 }
 
-export function buildIssueActionTool(description: string, run: (issueId: string) => Promise<{ ok: true } | { error: string }>): Tool {
-  return tool({
-    description,
-    inputSchema: z.object({ issueId: z.string().describe("The New Relic issue id, from list_nr_issues") }),
-    execute: ({ issueId }) => run(issueId),
-  });
-}
-
-export function buildNewRelicIssueTools(provider: NewRelicProvider, db?: Db): Record<"list_nr_issues" | "ack_nr_issue" | "close_nr_issue", Tool> {
-  return {
-    list_nr_issues: buildListIssuesTool(provider, db),
-    ack_nr_issue: buildIssueActionTool(
-      "Acknowledge an issue in New Relic. Use it only when the user asks. State the action and its result in the answer.",
-      (id) => provider.ackIssue(id),
-    ),
-    close_nr_issue: buildIssueActionTool(
-      "Close an issue in New Relic. Use it only when the user asks. State the action and its result in the answer.",
-      (id) => provider.resolveIssue(id),
-    ),
-  };
+export function buildNewRelicIssueTools(provider: NewRelicProvider, db?: Db): { list_nr_issues: Tool } {
+  return { list_nr_issues: diagnosticRead(buildListIssuesTool(provider, db)) };
 }
 
 // ── Tool factories ──
@@ -220,6 +211,15 @@ export function createNewRelicDirectTools(
     providerType: "newrelic",
     tools: {
       execute_nrql: buildExecuteNrqlTool(provider, collectedQueries, db as Db | undefined),
+      list_nr_alert_conditions: diagnosticRead(queryTool({
+        description: "Look up New Relic alert definitions, their NRQL and thresholds by condition name. Definitions alone do not establish a firing.",
+        queryDescription: "All or part of the condition name",
+        collectedQueries,
+        run: async (name, signal) => {
+          const rows = await provider.alertConditions(name, signal);
+          return { rows, analysis: JSON.stringify(rows) };
+        },
+      })),
       ...buildNewRelicIssueTools(provider, db as Db | undefined),
     },
     prompt: directModeSystemPrompt,

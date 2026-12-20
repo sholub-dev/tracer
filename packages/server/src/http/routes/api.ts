@@ -1,4 +1,4 @@
-import type { Hono } from "hono";
+import type { Context as HonoContext, Hono } from "hono";
 import { z } from "zod";
 import { and, eq, gte, sql } from "drizzle-orm";
 import type { UIMessage } from "ai";
@@ -7,7 +7,7 @@ import type { Context } from "../../trpc/context.js";
 import { agentRuns, chatSessions } from "../../db/schema.js";
 import { SESSION_BUSY } from "../../agents/base-agent.js";
 import { startAgentSession } from "../../agents/start-session.js";
-import { extractAnalysis } from "../../agents/analysis.js";
+import { answerReview, extractAnalysis } from "../../agents/analysis.js";
 import { decodeMessages } from "../../lib/messages-codec.js";
 
 const MAX_MESSAGE_CHARS = 1_000_000;
@@ -15,14 +15,35 @@ const MAX_MESSAGE_CHARS = 1_000_000;
 const analyzeBody = z.object({
   message: z.string().max(MAX_MESSAGE_CHARS).optional(),
   sessionId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine((id) => !id.startsWith("__"), "reserved session id").nullish(),
-  provider: z.string().nullish(),
+  provider: z.string().trim().min(1).nullish(),
+  mode: z.enum(["investigate", "direct"]).default("investigate"),
 });
+
+/** Direct mode: the message is the provider's own query, run as given; the raw result comes back with no model and no session. */
+async function runDirect(c: HonoContext, context: Context, query: string, provider: string | null | undefined) {
+  await context.providers.whenLoaded();
+  const all = context.providers.getAllProviders().filter((p) => p.connected);
+  const chosen = provider ? all.find((p) => p.type === provider) : all.length === 1 ? all[0] : undefined;
+  if (!chosen) {
+    const names = all.map((p) => p.type).join(", ") || "none connected";
+    return c.json({ status: "error", error: provider ? `provider "${provider}" is not connected (connected: ${names})` : `\`provider\` is required in direct mode (connected: ${names})` }, 400);
+  }
+  if (chosen.type !== "newrelic" && chosen.type !== "posthog") {
+    return c.json({ status: "error", error: "Direct queries support New Relic and PostHog only." }, 400);
+  }
+  try {
+    return c.json({ status: "done", mode: "direct", provider: chosen.type, result: await chosen.executeRawQuery(query) });
+  } catch (err) {
+    return c.json({ status: "error", mode: "direct", provider: chosen.type, error: err instanceof Error ? err.message : String(err) }, 502);
+  }
+}
 
 /**
  * Headless analysis API for other local agents (e.g. Claude Code). Runs the same
  * investigation agent as the web UI, but blocks until completion and returns only
  * the final analysis message as JSON. Sessions are tagged `kind: "api"` so they
  * appear in their own sidebar group and can be resumed by passing `sessionId`.
+ * With `mode: "direct"` it runs the given query on one provider and returns the raw result instead.
  */
 export function registerApiRoutes(app: Hono, context: Context): void {
   app.post("/api/v1/analyze", async (c) => {
@@ -34,6 +55,11 @@ export function registerApiRoutes(app: Hono, context: Context): void {
     const message = body.message?.trim() ?? "";
     if (!message) {
       return c.json({ status: "error", error: "`message` is required" }, 400);
+    }
+
+    if (body.mode === "direct") {
+      if (body.sessionId) return c.json({ status: "error", error: "Direct mode does not use sessions." }, 400);
+      return runDirect(c, context, message, body.provider);
     }
 
     const sessionId = body.sessionId ?? crypto.randomUUID();
@@ -92,6 +118,7 @@ export function registerApiRoutes(app: Hono, context: Context): void {
       sessionId,
       status: row?.status ?? "done",
       analysis,
+      review: answerReview(finalMessages),
       queries,
       usage,
       model,

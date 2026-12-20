@@ -49,15 +49,20 @@ function printHelp() {
 
 Usage:
   tracer-sh                                  Start the Tracer server (default http://127.0.0.1:3579)
-  tracer-sh analyze "<message>" [options]    Run a headless investigation on a running server
+  tracer-sh analyze "<message>" [options]    Run a headless investigation, or a direct query, on a running server
   tracer-sh --help                           Show this help
   tracer-sh --version                        Print the version
 
 analyze options:
   -s, --session <id>     Resume an existing session by id (preserves full context)
   -p, --provider <name>  Scope to one provider (newrelic, gcp, posthog); omit for unified mode
+  -m, --mode <mode>      investigate (default): the agent investigates the question.
+                         direct: run NRQL or HogQL without a model or session,
+                         and print result rows as JSON. Needs --provider when more
+                         than one provider is connected.
       --json             Print the full JSON envelope:
-                         { sessionId, status, analysis, queries, usage, model }.
+                         { sessionId, status, analysis, review, queries, usage, model }.
+                         Direct mode: { status, mode, provider, result }.
                          The "queries" array holds the FULL raw rows and can be very
                          large. Without --json, stdout is just the analysis prose and the
                          line "session <id> · <model>" is written to stderr.
@@ -73,6 +78,7 @@ Examples:
   tracer-sh analyze "Why did checkout error rate spike after 14:00 UTC?"
   tracer-sh analyze "Now break that down by service." --session <id>
   tracer-sh analyze "Top 5 slowest GCP Cloud Run requests." --provider gcp
+  tracer-sh analyze "SELECT count(*) FROM Transaction SINCE 1 hour ago" --mode direct --provider newrelic
 `);
 }
 
@@ -100,19 +106,30 @@ async function runAnalyze(args) {
   let message;
   let sessionId;
   let provider;
+  let mode = "investigate";
   let asJson = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--help" || a === "-h") { printHelp(); process.exit(0); }
+    if (["--provider", "-p", "--session", "-s", "--mode", "-m"].includes(a) &&
+        (!args[i + 1]?.trim() || args[i + 1].startsWith("-"))) {
+      console.error("Missing value for " + a);
+      process.exit(2);
+    }
     else if (a === "--json") asJson = true;
     else if (a === "--session" || a === "-s") sessionId = args[++i];
     else if (a === "--provider" || a === "-p") provider = args[++i];
-    else if (message === undefined) message = a;
+    else if (a === "--mode" || a === "-m") mode = args[++i];
+    else if (message === undefined && !a.startsWith("-")) message = a;
+    else {
+      console.error("Unexpected argument. See tracer-sh analyze --help.");
+      process.exit(2);
+    }
   }
 
-  if (!message) {
-    console.error('Usage: tracer-sh analyze "<message>" [--session <id>] [--provider <name>] [--json]');
+  if (!message || (mode !== "investigate" && mode !== "direct") || (mode === "direct" && sessionId)) {
+    console.error('Usage: tracer-sh analyze "<message>" [--mode investigate|direct] [--session <id>] [--provider <name>] [--json]\n(--session applies to investigate mode only)');
     process.exit(2);
   }
 
@@ -122,7 +139,7 @@ async function runAnalyze(args) {
 
   let res;
   try {
-    res = await postJson(url, { message, sessionId, provider });
+    res = await postJson(url, { message, sessionId, provider, mode });
   } catch (err) {
     const code = err?.code ?? err?.cause?.code;
     if (code === "ECONNREFUSED") {
@@ -140,7 +157,13 @@ async function runAnalyze(args) {
     process.exit(1);
   }
 
-  if (asJson) {
+  if (mode === "direct") {
+    if (data.mode !== "direct" || !Object.hasOwn(data, "result")) {
+      console.error("The server did not return a direct query result. Check its version.");
+      process.exit(1);
+    }
+    process.stdout.write(JSON.stringify(asJson ? data : data.result, null, 2) + "\n");
+  } else if (asJson) {
     process.stdout.write(JSON.stringify(data, null, 2) + "\n");
   } else {
     process.stdout.write((data.analysis || "") + "\n");

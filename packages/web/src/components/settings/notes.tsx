@@ -39,7 +39,7 @@ export const PROVIDER_NOTES: Record<string, ReactNode> = {
         </li>
       </CanDo>
       <div className="text-muted-foreground">
-        It only reads via NRQL. It cannot write, modify, deploy or delete anything. A New Relic User key inherits your
+        Tracer also reads alert conditions and issues through NerdGraph. A New Relic User key inherits your
         role, so for least privilege use a user scoped to read-only access.
       </div>
     </Note>
@@ -68,23 +68,7 @@ export const PROVIDER_NOTES: Record<string, ReactNode> = {
 
 export const JIRA_NOTE = (
   <Note>
-    <div>
-      Create a token (use the plain <Strong>Create API token</Strong>, not "with scopes") at{" "}
-      <NoteLink href="https://id.atlassian.com/manage-profile/security/api-tokens" />
-    </div>
-    <CanDo>
-      <li>
-        <Strong>Read an issue</Strong>: summary, description, status, type, priority, assignee, reporter, labels,
-        components, fix versions, resolution, dates and its comment thread
-      </li>
-      <li>
-        <Strong>Post a comment</Strong>: plain text, only when you ask
-      </li>
-    </CanDo>
-    <div className="text-muted-foreground">
-      It cannot edit, transition, delete, bulk-read or administer anything else. The token uses its account's
-      permissions, so for least privilege point it at a Jira account limited to the projects Tracer should touch.
-    </div>
+    Jira settings are retained for compatibility. Investigations cannot read Jira issues or post comments.
   </Note>
 );
 

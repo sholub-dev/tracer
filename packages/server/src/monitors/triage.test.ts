@@ -10,7 +10,7 @@ import type { ProviderRegistry } from "../providers/registry.js";
 import { CONFIG } from "../config.js";
 import { NewRelicProvider } from "../providers/newrelic/newrelic.provider.js";
 import type { AiIssue } from "../providers/newrelic/nerdgraph.client.js";
-import { applyTriage, checkWatches, TRIAGE_EFFECT, closedCheckPrompt, decide, issuesPrompt, monitorIssueTools, incidentRefs, reportIssueStatusTool, wakeupExtras, type DecideInput } from "./triage.js";
+import { applyTriage, checkWatches, TRIAGE_EFFECT, closedCheckPrompt, decide, issuesPrompt, incidentRefs, reportIssueStatusTool, wakeupExtras, type DecideInput } from "./triage.js";
 import { buildMessage, firingRerun } from "./scheduler.js";
 import { writeSlackConfig } from "../integrations/slack.js";
 import { MONITOR_ROLE } from "./alert-summary.js";
@@ -37,7 +37,7 @@ function memoryDb(globalOn = true): Db {
       summary TEXT, summary_up_to INTEGER, summary_created_at INTEGER, run_scope TEXT, resumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, active_at INTEGER
     );
     INSERT INTO chat_sessions VALUES ('s1', 'Firing', '[]', 'idle', 'monitor', NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
-    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL);
+    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
     CREATE TABLE monitor_triggers (
       id TEXT PRIMARY KEY, monitor_id TEXT, triggered_at INTEGER, window_start INTEGER NOT NULL, session_id TEXT, reported TEXT, device_id TEXT, outcome TEXT
     );
@@ -70,9 +70,11 @@ function fakeNewRelic(states: Record<string, AiIssue["state"]>, globalOn = true)
   provider.connected = true;
   const resolved: string[] = [];
   const acked: string[] = [];
-  provider.ackIssue = async (id) => { acked.push(id); return { ok: true }; };
+  Object.assign(provider, {
+    ackIssue: async (id: string) => { acked.push(id); return { ok: true }; },
+    resolveIssue: async (id: string) => { resolved.push(id); return { ok: true }; },
+  });
   provider.aiIssues = async (filter) => (filter.ids ?? []).filter((id) => states[id]).map((id) => ({ issueId: id, state: states[id] }) as AiIssue);
-  provider.resolveIssue = async (id) => { resolved.push(id); return { ok: true }; };
   const context = { db: memoryDb(globalOn), providers: { getProvider: () => provider, getAllProviders: () => [provider] } as unknown as ProviderRegistry, activeStreams: new Map() } as Context;
   return { context, resolved, acked };
 }
@@ -86,7 +88,7 @@ test("decide follows the triage rules", () => {
   assert.equal(decide({ ...base, watchExpired: true }).ping, true);
   assert.deepEqual(decide({ ...base, hasFollowUp: false }), { outcome: "left_open", ping: true, reason: "no re-check set" });
   assert.equal(decide({ ...base, verdict: "unknown" }).outcome, "left_open");
-  assert.deepEqual(decide({ ...base, verdict: "stopped" }), { outcome: "left_open", ping: true, reason: "not closed" });
+  assert.deepEqual(decide({ ...base, verdict: "stopped" }), { outcome: "left_open", ping: true, reason: "signal stopped" });
   assert.deepEqual(decide({ ...base, nrClosed: true }), { outcome: "nr_closed", ping: false });
   assert.deepEqual(decide({ ...base, nrClosed: true, verdict: "stopped" }), { outcome: "nr_closed", ping: false });
 });
@@ -112,81 +114,19 @@ test("report_issue_status rejects ids outside the firing and records allowed one
   const run = (input: Parameters<NonNullable<typeof t.execute>>[0]) => t.execute!(input, { toolCallId: "c", messages: [] } as never);
   assert.ok("error" in (await run({ severity: "low", issues: [{ issueId: "a", status: "stopped", reason: "errors back to 0 since 13:58" }, { issueId: "zzz", status: "stopped", reason: "errors back to 0 since 13:58" }] }) as object));
   assert.equal((await db.select().from(schema.alertIssues).get())?.verdict, null);
-  assert.deepEqual(await run({ severity: "high", issues: [{ issueId: "a", status: "ongoing", reason: "errors back to 0 since 13:58" }] }), { recorded: 1, next: "Tracer reports these statuses and your closes after the run." });
+  assert.deepEqual(await run({ severity: "high", issues: [{ issueId: "a", status: "ongoing", reason: "errors back to 0 since 13:58" }] }), { recorded: 1, next: "Tracer reports these statuses after the run." });
   const row = await db.select().from(schema.alertIssues).get();
   assert.equal(row?.verdict, "ongoing");
   assert.equal(row?.severity, "high");
 });
 
-const toolRun = (t: unknown, issueId: string) =>
-  (t as { execute: (i: unknown, o: unknown) => Promise<unknown> }).execute({ issueId }, { toolCallId: "c", messages: [] });
-
-test("the monitor close tool rejects an id outside the firing and names the allowed ids", async () => {
-  const { context, resolved, acked } = fakeNewRelic({ a: "ACTIVATED" });
-  const tools = monitorIssueTools(context, ["a", "b"], "s1");
-  const error = await toolRun(tools.close_nr_issue, "zzz") as { error: string };
-  assert.match(error.error, /zzz/);
-  assert.match(error.error, /a, b/);
-  assert.ok("error" in (await toolRun(tools.ack_nr_issue, "zzz") as object));
-  assert.deepEqual([acked, resolved], [[], []]);
-});
-
-test("the monitor close tool closes and marks the issue closed, even when the ack fails", async () => {
-  const { context, resolved } = fakeNewRelic({ a: "ACTIVATED" });
-  await addIssue(context.db, "a");
-  const provider = context.providers.getProvider("newrelic") as NewRelicProvider;
-  provider.ackIssue = async () => ({ error: "ack failed" });
-  assert.deepEqual(await toolRun(monitorIssueTools(context, ["a"], "s1").close_nr_issue, "a"), { ok: true });
-  assert.deepEqual(resolved, ["a"]);
-  assert.equal((await context.db.select().from(schema.alertIssues).get())?.state, "closed");
-});
-
-test("the monitor close tool acks before it closes", async () => {
-  const { context, acked, resolved } = fakeNewRelic({ a: "ACTIVATED" });
-  await addIssue(context.db, "a");
-  await toolRun(monitorIssueTools(context, ["a"], "s1").close_nr_issue, "a");
-  assert.deepEqual([acked, resolved], [["a"], ["a"]]);
-});
-
-test("the monitor close tool leaves the row pending when New Relic fails to close", async () => {
-  const { context } = fakeNewRelic({ a: "ACTIVATED" });
-  await addIssue(context.db, "a");
-  const provider = context.providers.getProvider("newrelic") as NewRelicProvider;
-  provider.resolveIssue = async () => ({ error: "boom" });
-  assert.deepEqual(await toolRun(monitorIssueTools(context, ["a"], "s1").close_nr_issue, "a"), { error: "boom" });
-  assert.equal((await context.db.select().from(schema.alertIssues).get())?.state, "pending");
-  await context.db.update(schema.alertIssues).set({ verdict: "stopped", severity: "low" }).run();
-  assert.match((await applyTriage(context, "s1", false))!.action, /^Left open \(close failed\)$/);
-});
-
-test("the monitor ack and close tools refuse while the Settings switch is off", async () => {
-  const { context, acked, resolved } = fakeNewRelic({ a: "ACTIVATED" }, false);
-  await addIssue(context.db, "a");
-  const tools = monitorIssueTools(context, ["a"], "s1");
-  assert.match((await toolRun(tools.close_nr_issue, "a") as { error: string }).error, /turned off/);
-  assert.ok("error" in (await toolRun(tools.ack_nr_issue, "a") as object));
-  assert.deepEqual([acked, resolved], [[], []]);
-  assert.equal((await context.db.select().from(schema.alertIssues).get())?.state, "pending");
-});
-
-test("the close tool does not refuse a condition Tracer closed often; the prompt reports the count", async () => {
-  const { context, resolved } = fakeNewRelic({ e: "ACTIVATED" });
-  for (const [n, sessionId] of ["s2", "s3", "s4", "s5"].entries()) await addIssue(context.db, `old${n}`, { sessionId, state: "closed" });
-  await addIssue(context.db, "e");
-  assert.deepEqual(await toolRun(monitorIssueTools(context, ["e"], "s1").close_nr_issue, "e"), { ok: true });
-  assert.deepEqual(resolved, ["e"]);
-  const text = issuesPrompt([{ issueId: "e", conditionName: ["Errors"], title: ["Issue e"] } as unknown as AiIssue], new Map([["e", 4]])).join("\n");
-  assert.match(text, /- e: Errors \| Issue e \| Tracer closed this condition 4 times on earlier firings in the last 24h/);
+test("the prompt identifies the issue and explains recurring status", () => {
+  const text = issuesPrompt([{ issueId: "e", conditionName: ["Errors"], title: ["Issue e"] } as unknown as AiIssue]).join("\n");
+  assert.match(text, /- e: Errors \| Issue e/);
   assert.match(text, /keeps coming back after closes is usually recurring/);
 });
 
-test("no monitor ack or close tool exists without issues or without New Relic", () => {
-  const { context } = fakeNewRelic({});
-  assert.deepEqual(monitorIssueTools(context, [], "s1"), {});
-  assert.deepEqual(monitorIssueTools({ ...context, providers: { getProvider: () => undefined } as unknown as ProviderRegistry }, ["a"], "s1"), {});
-});
-
-test("applyTriage records what the agent did: closed, nr_closed, left open, watching", async () => {
+test("applyTriage preserves legacy closures and records current issue states", async () => {
   const { context, resolved, acked } = fakeNewRelic({ b: "ACTIVATED", c: "ACTIVATED", d: "CLOSED", e: "ACTIVATED" });
   await addIssue(context.db, "a", { state: "closed", verdict: "stopped", severity: "high", reason: "errors back to 0 since 13:58" });
   await addIssue(context.db, "b", { verdict: "ongoing", severity: "low" });
@@ -200,7 +140,7 @@ test("applyTriage records what the agent did: closed, nr_closed, left open, watc
   assert.deepEqual([acked, resolved], [[], []], "Tracer no longer acts itself");
   assert.equal(result?.ping, true);
   assert.match(result!.action, /Acked and closed in New Relic: Errors\. Why: errors back to 0 since 13:58/);
-  assert.match(result!.action, /Left open \(not closed\): Errors/);
+  assert.match(result!.action, /Left open \(signal stopped\): Errors/);
 });
 
 test("applyTriage omits the title for one issue, keeps it for several, and gives Why only for a close", async () => {
@@ -241,20 +181,19 @@ test("applyTriage leaves an ongoing issue open and pings when no follow-up timer
   assert.match(result!.action, /^Left open \(no re-check set\)$/);
 });
 
-test("a follow-up wake-up gives the close tool for its issues; the agent closes and the re-check reports it", async () => {
+test("a follow-up reports recovery without changing the New Relic issue", async () => {
   const { context, resolved } = fakeNewRelic({ a: "ACTIVATED" });
   await addIssue(context.db, "a", { state: "watching", verdict: "ongoing", severity: "low", watchUntil: Math.floor(Date.now() / 1000) + 3600 });
   const extras = await wakeupExtras(context, "s1");
   assert.equal((await context.db.select().from(schema.alertIssues).get())?.state, "pending");
   assert.match(extras.lines.join("\n"), /- a: Errors \| Issue a/);
-  assert.deepEqual(Object.keys(extras.tools!).sort(), ["ack_nr_issue", "close_nr_issue", "report_alert_summary", "report_issue_status"]);
-  await toolRun(extras.tools!.close_nr_issue, "a");
+  assert.deepEqual(Object.keys(extras.tools!).sort(), ["report_alert_summary", "report_issue_status"]);
   const t = extras.tools!.report_issue_status as ReturnType<typeof reportIssueStatusTool>;
   await t.execute!({ severity: "low", issues: [{ issueId: "a", status: "stopped", reason: "errors back to 0 since 13:58" }] }, { toolCallId: "c", messages: [] } as never);
   const result = await applyTriage(context, "s1", true, ["a"]);
-  assert.equal((await context.db.select().from(schema.alertIssues).get())?.state, "closed");
-  assert.deepEqual(resolved, ["a"]);
-  assert.match(result!.action, /^Acked and closed in New Relic\. Why: errors back to 0 since 13:58$/);
+  assert.equal((await context.db.select().from(schema.alertIssues).get())?.state, "left_open");
+  assert.deepEqual(resolved, []);
+  assert.match(result!.action, /^Left open \(signal stopped\)$/);
 });
 
 test("a follow-up wake-up stops watching when triage is off or the 24h cap passed", async () => {
@@ -318,13 +257,13 @@ test("a retried firing gets report_issue_status for its pending issues, triages 
   await withSlack(context.db, async (posts) => {
     const rerun = (await firingRerun(context, "s1"))!;
     assert.ok(rerun.tools.report_alert_summary);
-    await toolRun(rerun.tools.close_nr_issue, "a");
+    assert.equal(rerun.tools.close_nr_issue, undefined);
     const t = rerun.tools.report_issue_status as ReturnType<typeof reportIssueStatusTool>;
     await t.execute!({ severity: "low", issues: [{ issueId: "a", status: "stopped", reason: "errors back to 0 since 13:58" }] }, { toolCallId: "c", messages: [] } as never);
     rerun.onComplete({});
     rerun.onComplete({});
     await settle(() => posts.length > 0);
-    assert.deepEqual(resolved, ["a"]);
+    assert.deepEqual(resolved, []);
     assert.equal(posts.length, 1);
     assert.equal(await reported(context.db), "done");
     assert.equal((await firingRerun(context, "s1")), null, "a reported firing is a plain chat");
@@ -364,7 +303,7 @@ test("closedCheckPrompt asks to check the incident state and states what Tracer 
   assert.doesNotMatch(closedCheckPrompt(null, false).join("\n"), /Slack/);
 });
 
-test("a firing whose every attempt failed posts once and keeps its issues for a Retry, which acks and closes", async () => {
+test("a firing whose every attempt failed posts once and keeps its issues for a read-only retry", async () => {
   const { context, resolved } = fakeNewRelic({ a: "ACTIVATED" });
   await addIssue(context.db, "a", { verdict: "stopped", severity: "low" });
   await withSlack(context.db, async (posts) => {
@@ -373,7 +312,7 @@ test("a firing whose every attempt failed posts once and keeps its issues for a 
     first.onComplete({ error: "Overloaded" });
     await settle(() => posts.length > 0);
     assert.equal(posts.length, 1);
-    assert.match(posts[0], /Investigation failed\. Issues it did not close stay open\./);
+    assert.match(posts[0], /Investigation failed\. New Relic issues were left unchanged\./);
     const row = await context.db.select().from(schema.alertIssues).get();
     assert.equal(row?.state, "pending");
     assert.equal(row?.verdict, null, "a failed run's report is not trusted");
@@ -384,14 +323,14 @@ test("a firing whose every attempt failed posts once and keeps its issues for a 
     retry.onComplete({ error: "Overloaded" });
     await settle(() => false);
     assert.equal(posts.length, 1, "a repeated failure is not posted again");
-    await toolRun(retry.tools.close_nr_issue, "a");
+    assert.equal(retry.tools.ack_nr_issue, undefined);
     const t = retry.tools.report_issue_status as ReturnType<typeof reportIssueStatusTool>;
     await t.execute!({ severity: "low", issues: [{ issueId: "a", status: "stopped", reason: "errors back to 0 since 13:58" }] }, { toolCallId: "c", messages: [] } as never);
     retry.onComplete({});
     await settle(() => posts.length > 1);
     assert.equal(posts.length, 2);
-    assert.match(posts[1], /Acked and closed in New Relic/);
-    assert.deepEqual(resolved, ["a"]);
+    assert.match(posts[1], /Left open/);
+    assert.deepEqual(resolved, []);
     assert.equal(await reported(context.db), "done");
   });
 });
@@ -439,7 +378,7 @@ test("without Slack the firing has the alert report with no Slack fields, and no
   const tool = (await firingRerun(context, "s1"))!.tools.report_alert_summary as { description: string };
   assert.deepEqual(fields(tool), ["severity", "state"]);
   assert.doesNotMatch(tool.description, /Slack/);
-  const text = buildMessage(monitorRow, 3, { start: 0, end: 60 }, groups, [], issuesPrompt(issueList, new Map()), false, false);
+  const text = buildMessage(monitorRow, 3, { start: 0, end: 60 }, groups, [], issuesPrompt(issueList), false, false);
   assert.doesNotMatch(text, /Slack/);
   assert.ok(text.includes(MONITOR_ROLE));
   assert.match(text, /call report_alert_summary once with the severity and the state/);
@@ -693,7 +632,7 @@ test("an interrupted firing that never reported posts one Investigation failed l
   });
 });
 
-test("a completed run acks the issues still open and unacked in New Relic when triage is on", async () => {
+test("a completed run leaves New Relic issues untouched even when triage is on", async () => {
   const { context, acked } = fakeNewRelic({ a: "ACTIVATED", b: "CLOSED", c: "ACTIVATED" });
   for (const id of ["a", "b", "c"]) await addIssue(context.db, id);
   const provider = context.providers.getProvider("newrelic") as NewRelicProvider;
@@ -702,7 +641,7 @@ test("a completed run acks the issues still open and unacked in New Relic when t
   await withSlack(context.db, async (posts) => {
     (await firingRerun(context, "s1"))!.onComplete({});
     await settle(() => posts.length > 0);
-    assert.deepEqual(acked, ["a"]);
+    assert.deepEqual(acked, []);
   });
 });
 

@@ -2,8 +2,9 @@ import { useId, useMemo, useState, type ComponentProps } from "react";
 import { Area, Bar, BarChart, CartesianGrid, Cell, ComposedChart, ReferenceArea, ReferenceDot, ReferenceLine, XAxis, YAxis } from "recharts";
 import { ChartContainer, ChartLegend, ChartTooltip, ChartTooltipContent, type ChartConfig } from "@/components/ui/chart";
 import { cn } from "@/lib/utils";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { formatClock, formatDateTime, formatShortDate } from "../../lib/format";
-import { coerceNumeric, expandObjectColumns, mainMemberColumns } from "../../lib/result-utils";
+import { formatValue, coerceNumeric, expandObjectColumns, mainMemberColumns } from "../../lib/result-utils";
 import { splitSeriesLabels } from "../../lib/series-labels";
 import { LEGEND_RESERVE } from "./legend-reserve";
 
@@ -100,7 +101,9 @@ function useSeriesVisibility() {
 }
 
 function formatTick(unix: number, span: number): string {
-  return span <= DAY ? formatClock(unix) : formatShortDate(unix);
+  if (span <= DAY) return formatClock(unix);
+  // Keep midnight as a date marker, and show hours between days on short incident windows.
+  return span <= 3 * DAY && new Date(unix * 1000).getHours() ? formatClock(unix) : formatShortDate(unix);
 }
 
 // About six ticks on local clock boundaries: minutes/hours within a day, whole days beyond.
@@ -108,8 +111,8 @@ function timeTicks(min: number, max: number): number[] {
   const span = max - min;
   const ticks: number[] = [];
   if (span <= 0) return [min];
-  if (span <= DAY) {
-    const step = [5, 10, 15, 30, 60, 120, 180, 240, 360].map((m) => m * MINUTE).find((s) => span / s <= 7) ?? 360 * MINUTE;
+  if (span <= 3 * DAY) {
+    const step = [1, 2, 5, 10, 15, 30, 60, 120, 180, 240, 360, 480, 720].map((m) => m * MINUTE).find((s) => span / s <= 7) ?? 360 * MINUTE;
     const offset = -new Date(min * 1000).getTimezoneOffset() * MINUTE;
     for (let t = Math.ceil((min + offset) / step) * step - offset; t <= max; t += step) ticks.push(t);
     return ticks;
@@ -280,7 +283,10 @@ function TimeseriesPlot({ series, containerSize, plotHeight, threshold, dualAxis
   const min = xs[0] ?? 0;
   const max = xs[xs.length - 1] ?? 0;
   const span = max - min;
-  const ticks = useMemo(() => timeTicks(min, max), [min, max]);
+  const mobile = useIsMobile();
+  // Label short, minute-spaced observations at the bucket starts cited in the answer.
+  const ticks = useMemo(() => xs.length <= 7 && xs.every((x, i) => !i || x - xs[i - 1] === MINUTE)
+    ? xs : timeTicks(min, max), [xs, min, max]);
 
   const values = series.filter((s) => isVisible(s.name)).flatMap((s) => s.data.map((p) => p.y)).filter((v): v is number => v != null);
   const yMin = Math.min(0, ...values);
@@ -317,7 +323,7 @@ function TimeseriesPlot({ series, containerSize, plotHeight, threshold, dualAxis
           scale="time"
           domain={["dataMin", "dataMax"]}
           ticks={ticks}
-          tickFormatter={(t: number) => formatTick(t, span)}
+          tickFormatter={(t: number) => mobile && span > DAY && span <= 3 * DAY ? formatDateTime(t) : formatTick(t, span)}
           interval="preserveStartEnd"
           minTickGap={24}
           tickLine={false}
@@ -359,7 +365,7 @@ function TimeseriesPlot({ series, containerSize, plotHeight, threshold, dualAxis
               formatter={(value, name) => (
                 <div className="flex w-full items-center justify-between gap-4">
                   <span className="text-muted-foreground">{config[String(name)]?.label}</span>
-                  <span className="font-medium text-foreground">{formatYAxis(value)}</span>
+                  <span className="font-medium text-foreground">{formatValue(value)}</span>
                 </div>
               )}
             />
@@ -397,7 +403,7 @@ function TimeseriesPlot({ series, containerSize, plotHeight, threshold, dualAxis
             strokeDasharray={s.dashed ? "6 4" : undefined}
             strokeOpacity={s.dashed ? 0.6 : 1}
             fill={`url(#${gradientId}${keys[i]})`}
-            connectNulls={!counts[i]}
+            connectNulls={false}
             dot={false}
             activeDot={{ r: 4, strokeWidth: 2, stroke: "var(--card)" }}
             isAnimationActive={false}
@@ -424,6 +430,22 @@ export function TimeseriesChart({ rows: raw, containerSize, threshold }: { rows:
   const dualAxis = usesDualAxis({ hasFacet, hasComparison, threshold });
   const plotHeight = hasFacet ? 300 : 280;
   const shared = { plotHeight, threshold: hasComparison ? undefined : threshold };
+  // If the smaller metrics still span multiple scales, a percentage can
+  // disappear against a count on the right axis. Keep both plots readable.
+  if (dualAxis && !threshold && !containerSize && series.length > 2) {
+    const right = rightAxisFlags(series);
+    const colored = series.map((s, i) => ({ ...s, group: s.group ?? i }));
+    const small = colored.filter((_, i) => right[i]);
+    if (rightAxisFlags(small).some(Boolean)) {
+      const large = colored.filter((_, i) => !right[i]);
+      return <>
+        {small.length === 1 && <div className="text-xs text-muted-foreground">{small[0].name}</div>}
+        <TimeseriesPlot series={small} dualAxis sharePrefix plotHeight={210} />
+        {large.length === 1 && <div className="mt-3 text-xs text-muted-foreground">{large[0].name}</div>}
+        <TimeseriesPlot series={large} dualAxis sharePrefix plotHeight={180} />
+      </>;
+    }
+  }
   return <TimeseriesPlot series={series} containerSize={containerSize} dualAxis={dualAxis} sharePrefix={!hasFacet} {...shared} />;
 }
 

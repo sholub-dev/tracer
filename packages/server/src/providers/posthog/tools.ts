@@ -1,3 +1,4 @@
+import { diagnosticRead } from "../../tools/diagnostic-reads.js";
 /**
  * PostHog tool factories: the execute_hogql tool and the direct-mode kit.
  */
@@ -13,7 +14,7 @@ function buildExecuteHogqlTool(
   provider: PosthogProvider,
   collectedQueries: ProviderQuery[],
 ) {
-  return queryTool({
+  return diagnosticRead(queryTool({
     description: "Execute a HogQL query against PostHog.",
     queryDescription: "The HogQL query to execute. Alias every selected value and facet with AS '<plain name>' (a person reads the column names).",
     collectedQueries,
@@ -23,7 +24,7 @@ function buildExecuteHogqlTool(
       // original rows: HogQL already returns buckets as readable strings under their own alias.
       return { rows: toChartRows(raw), analysis: formatHogqlCsv(raw, query) };
     },
-  });
+  }));
 }
 
 export function createPosthogDirectTools(

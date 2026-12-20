@@ -9,8 +9,7 @@ import { trpc } from "../lib/trpc";
 import { parseMessages, useParsedMessages } from "../lib/chat-utils";
 import { useDeleteSession, usePersistedState } from "../lib/hooks";
 import { useOnResume } from "../lib/resume";
-import { sessionKindLabel } from "../lib/session-kind";
-import { formatTime } from "../lib/format";
+import { sessionKindKey, sessionKindLabel } from "../lib/session-kind";
 import { SessionLoadError } from "../components/chat/SessionLoadError";
 import { LiveStreamView } from "../components/chat/LiveStreamView";
 import { ChatCore, type ChatCoreRef } from "../components/chat/ChatCore";
@@ -29,11 +28,11 @@ import { ConfirmDialog } from "../components/common/ConfirmDialog";
 const PROVIDER_KEY = "tracer:activeProvider";
 const SETTLE_ATTEMPTS = 6;
 
-function sessionMeta(kind: string | null | undefined, messages: UIMessage[], at: number | undefined): string[] {
+function sessionMeta(kind: string | null | undefined, messages: UIMessage[]): string[] {
+  if (sessionKindKey(kind) === "chat") return [];
   return [
     sessionKindLabel(kind),
     kind === SESSION_KIND.MONITOR ? monitorNameOf(messages) : undefined,
-    at ? formatTime(at) : undefined,
   ].filter((s): s is string => !!s);
 }
 
@@ -71,7 +70,11 @@ export function Debug({ sessionId, isNew, onDeleted }: { sessionId: string; isNe
 
   // One failed refetch at run end must not leave "Running": retry with a growing wait until the session leaves "streaming".
   const unmounted = useRef(false);
-  useEffect(() => () => { unmounted.current = true; }, []);
+  useEffect(() => {
+    // Strict Mode remounts effects with the same ref. Re-enable the end-of-run refresh.
+    unmounted.current = false;
+    return () => { unmounted.current = true; };
+  }, []);
   const refetchUntilSettled = useMemo(() => singleFlight(async () => {
     for (let attempt = 0; attempt < SETTLE_ATTEMPTS && !unmounted.current; attempt++) {
       const { data } = await sessionQuery.refetch();
@@ -121,7 +124,7 @@ export function Debug({ sessionId, isNew, onDeleted }: { sessionId: string; isNe
           <SessionHeader
             chatId={sessionId}
             title={live.title === DEFAULT_SESSION_TITLE ? undefined : live.title}
-            meta={sessionMeta(live.kind, liveMsgs, live.updatedAt)}
+            meta={sessionMeta(live.kind, liveMsgs)}
             cost={costText}
             streaming={running}
             postMortemDisabled
@@ -160,7 +163,6 @@ export function Debug({ sessionId, isNew, onDeleted }: { sessionId: string; isNe
         activeProvider={scope}
         sessionTitle={sessionQuery.data?.title}
         sessionKind={sessionQuery.data?.kind}
-        sessionUpdatedAt={sessionQuery.data?.updatedAt}
         summary={sessionQuery.data?.summary}
         summaryUpTo={sessionQuery.data?.summaryUpTo}
         summaryCreatedAt={sessionQuery.data?.summaryCreatedAt}
@@ -200,7 +202,7 @@ function ImportedView({ sessionId, sessionTitle, initialMessages, onDelete }: Im
         <SessionHeader
           chatId={sessionId}
           title={sourceTitle}
-          meta={["Imported", ...(date ? [`originally ${date}`] : [])]}
+          meta={["Imported"]}
           readOnly
           onCopyText={() => copyText(transcriptOf(sourceTitle, initialMessages), "Copied as text")}
           onDelete={onDelete}
@@ -219,14 +221,13 @@ interface DebugChatProps {
   activeProvider: string | null;
   sessionTitle?: string;
   sessionKind?: string | null;
-  sessionUpdatedAt?: number;
   summary?: string | null;
   summaryUpTo?: number | null;
   summaryCreatedAt?: number | null;
   onDelete: () => void;
 }
 
-function DebugChat({ chatId, initialMessages, sources, cost, costText, activeProvider, sessionTitle, sessionKind, sessionUpdatedAt, summary, summaryUpTo, summaryCreatedAt, onDelete }: DebugChatProps) {
+function DebugChat({ chatId, initialMessages, sources, cost, costText, activeProvider, sessionTitle, sessionKind, summary, summaryUpTo, summaryCreatedAt, onDelete }: DebugChatProps) {
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [editText, setEditText] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<number | null>(null);
@@ -245,7 +246,6 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
   // The edited message's attachments, taken when the edit starts and sent again with the new text.
   const editFiles = useRef<FileUIPart[]>([]);
   const utils = trpc.useUtils();
-  const [startedAt] = useState(() => Math.floor(Date.now() / 1000));
 
   // A run the server starts here (follow-up timer, API) flips the page to the live stream view.
   const listStatus = trpc.sessions.list.useQuery(undefined, { select: (l) => l.find((s) => s.id === chatId)?.status }).data;
@@ -457,7 +457,7 @@ function DebugChat({ chatId, initialMessages, sources, cost, costText, activePro
     <SessionHeader
       chatId={chatId}
       title={headerTitle}
-      meta={sessionMeta(sessionKind, initialMessages ?? [], sessionUpdatedAt ?? startedAt)}
+      meta={sessionMeta(sessionKind, initialMessages ?? [])}
       cost={costText}
       streaming={isStreaming}
       // Post-mortem sends directly, bypassing the disabled composer, so it is blocked mid-compaction too.

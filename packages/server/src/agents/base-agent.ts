@@ -1,4 +1,7 @@
-import { streamText, convertToModelMessages, hasToolCall, isStepCount, createUIMessageStream, toUIMessageStream, type UIMessage, type ToolSet, isTextUIPart } from "ai";
+import { checkedIssueReport } from "../tools/issue-review.js";
+import { clientStream, clientMessages } from "../lib/public-messages.js";
+import { anchorReads } from "../tools/diagnostic-reads.js";
+import { streamText, convertToModelMessages, hasToolCall, isStepCount, createUIMessageStream, toUIMessageStream, type UIMessage, type ModelMessage, type ToolSet, isTextUIPart } from "ai";
 import { and, eq, sql } from "drizzle-orm";
 import { CLIENT_TOOL_NAMES, DEFAULT_SESSION_TITLE, cardRejected, findingSchema, TOOL_NAMES, unixNow, splitAtAnalysis, findingFromMessages, findingMarkdown, turnStart, type AfterCompleteParams, type TokenUsage } from "@tracer-sh/shared";
 import { chatSessions } from "../db/schema.js";
@@ -8,20 +11,21 @@ import { resolveModel, type ProviderOptions } from "../llm/resolve.js";
 import { extractUsage, recordEachCall } from "../llm/usage.js";
 import { StreamBroadcaster } from "../lib/stream-broadcaster.js";
 import type { Context } from "../trpc/context.js";
-import { getCurrentDateBlock, getCurrentTimeText } from "../lib/current-context.js";
+import { getCurrentDateBlock, getCurrentTimeText, getTimezone } from "../lib/current-context.js";
 import { stampSentTime, withPromptCaching, withSentTimes } from "../llm/prompt-cache.js";
 import { ASK_USER_PROMPT, BASE_PROMPT, buildNoProviderPrompt, EVIDENCE_GROUNDING, PLAIN_LANGUAGE } from "../lib/shared-prompts.js";
 import { CONFIG, DEFAULTS } from "../config.js";
 import { isTransientError } from "../lib/transient.js";
 import { createToolGate } from "../tools/tool-gate.js";
+import { DIAGNOSIS, diagnosticText } from "../lib/diagnosis.js";
 import { NON_QUERY_TOOLS } from "../tools/grounding.js";
 import { ANALYSIS_TOOL_NAME, createBeginAnalysisTool } from "../tools/analysis-tool.js";
 import { drainSteer, newSteerState } from "./steer.js";
-import { harnessNote, questionIndex, reviewConclusion, reviewSummary } from "./utility/review.js";
-import { MAX_SEND_BACKS, reportFindingTool } from "../tools/finding-tool.js";
-import { isSlackSummaryTool, reportAlertSummaryTool } from "../monitors/alert-summary.js";
+import { harnessNote, questionIndex, reviewDismissal, diagnosticOnly, reviewConclusion, reviewSummary, type JudgeThread } from "./utility/review.js";
+import { reportFindingTool } from "../tools/finding-tool.js";
+import { dismissAlertTool, isSlackSummaryTool, reportAlertSummaryTool } from "../monitors/alert-summary.js";
 import { readResultTool } from "../tools/read-result-tool.js";
-import { citedOriginals, maskContext, restoreContext } from "./context-mask.js";
+import { maskContext, restoreContext } from "./context-mask.js";
 import { fence } from "../lib/fence.js";
 import { errorLine } from "../lib/error-line.js";
 
@@ -69,7 +73,7 @@ export function sanitizeMessages(messages: UIMessage[]): UIMessage[] {
         const p = part as Record<string, unknown>;
         // output-error parts are settled: convertToModelMessages turns them into error results.
         if (p.toolCallId && p.state !== "output-available" && p.state !== "output-error") {
-          return { ...p, state: "output-available", output: p.output ?? { error: "Aborted" } };
+          return { ...p, state: "output-available", output: p.output ?? { error: "Aborted", ...(p.type === "tool-report_finding" || p.type === "tool-report_alert_summary" ? { recorded: false } : {}) } };
         }
         return part;
       });
@@ -126,6 +130,7 @@ export interface ChatAgentConfig {
   resumed?: boolean;
   /** The run must end with a finding card: its last step forces the card, and a reply without one gets a repair pass. A chat run leaves the card to the agent. */
   requireFinding?: boolean;
+  referenceTime?: number;
 }
 
 /**
@@ -220,9 +225,7 @@ export function budgetNote(stepNumber: number, maxSteps: number, toolNames: stri
       : "This is the last step, and no query tools remain. Answer now from the results you have with report_finding. State only what the results show, and name the open question you did not reach.";
   }
   if (reserve > 1 && stepNumber === maxSteps - reserve) {
-    if (!requireFinding) return `At this point ${reserve} steps remained in this reply. Finish the link you are on, then answer from the results you have.`;
-    const analyzed = toolNames.includes(TOOL_NAMES.BEGIN_ANALYSIS);
-    return `At this point ${reserve} steps remained in this reply. Finish the link you are on, ${analyzed ? "settle the challenges" : "call begin_analysis"}, then write the card. State the next open link in unknown.`;
+    return `At this point ${reserve} steps remained in this reply. Focus on any material gaps and leave time to report the answer.`;
   }
   return undefined;
 }
@@ -257,6 +260,7 @@ interface RunConfig {
   provider: string;
   modelId: string;
   providerOptions: ProviderOptions;
+  referenceTime: number;
   compaction: { summary?: string | null; summaryUpTo?: number | null };
   /** Whether the run must end with a finding card. */
   requireFinding: boolean;
@@ -285,26 +289,76 @@ async function processLLMStream(
   const collected = await collectTools(sessionId);
   // One gate per attempt: it holds the tool calls of a step to the read limit and runs writes alone.
   // The run's own model reviews the conclusion; swap the tool before gating so it stays a gated write.
-  // The repair pass and the last step have no step left to fix a sent-back summary or to write a ledger for the card.
-  let lastStep: boolean = !!repair;
+  let lastStep = false;
   const gate = createToolGate();
-  const collectedTools = collected.tools;
+  const timeZone = await getTimezone(context.db);
+  const collectedTools = collected.tools && anchorReads(collected.tools, run.referenceTime, timeZone);
   // The original text of each result cut from the model input, for read_result and the reviewers.
   const originals = new Map<string, string>();
+  const secondOpinion: JudgeThread = { messages: [], transcript: "" };
+  const finalReview: JudgeThread = { messages: [], transcript: "" };
+  const interactive = collectedTools && TOOL_NAMES.ASK_USER in collectedTools;
+  const checkAnswers = collectedTools && (interactive || ANALYSIS_TOOL_NAME in collectedTools);
+  const reviewAnswer = (proposal: string, msgs: ModelMessage[], signal?: AbortSignal, thread?: JudgeThread) =>
+    reviewConclusion(context.db, sessionId, model, modelId, proposal, restoreContext(msgs, originals),
+      signal, providerOptions, questionStart, Object.keys(collectedTools ?? {}), gate.stepReads(), thread);
   const reviewed = collectedTools && {
     ...collectedTools,
     [READ_RESULT_TOOL]: readResultTool(originals),
     ...(ANALYSIS_TOOL_NAME in collectedTools && {
-      [ANALYSIS_TOOL_NAME]: createBeginAnalysisTool(
-        (ledger, msgs, signal) => reviewConclusion(context.db, sessionId, model, modelId, ledger, restoreContext(msgs, originals), signal, providerOptions, questionStart, Object.keys(collectedTools), gate.stepReads()),
-        (ledger, msgs) => citedOriginals(`${ledger.chain ?? ""} ${ledger.causeEvidence ?? ""}`, msgs, originals, CONFIG.citedResultsMaxChars),
+      [ANALYSIS_TOOL_NAME]: createBeginAnalysisTool((proposal, msgs, signal) =>
+        reviewAnswer(proposal, msgs, signal, secondOpinion)),
+    }),
+    ...(TOOL_NAMES.FINDING in collectedTools && {
+      [TOOL_NAMES.FINDING]: reportFindingTool({
         originals,
-        () => questionStart,
-        gate.stepReads,
+        turnFrom: () => questionStart,
+        final: () => lastStep,
+        stepReads: gate.stepReads,
+        review: checkAnswers ? (card, msgs, signal) => reviewAnswer(JSON.stringify(card), msgs, signal, finalReview) : undefined,
+      }),
+    }),
+    ...("report_issue_status" in collectedTools && {
+      report_issue_status: checkedIssueReport(collectedTools.report_issue_status as ToolSet[string], (report, msgs, signal) =>
+        reviewSummary(context.db, sessionId, model, modelId, report, restoreContext(msgs, originals),
+          signal, providerOptions, questionStart, gate.stepReads()))
+    }),
+    ...("dismiss_alert" in collectedTools && {
+      dismiss_alert: dismissAlertTool((reason, msgs, signal) =>
+        reviewDismissal(
+          context.db,
+          sessionId,
+          model,
+          modelId,
+          reason,
+          restoreContext(msgs, originals),
+          signal,
+          providerOptions,
+          questionStart,
+          gate.stepReads(),
+        ),
       ),
     }),
-    ...(TOOL_NAMES.FINDING in collectedTools && { [TOOL_NAMES.FINDING]: reportFindingTool(originals, () => questionStart, () => ANALYSIS_TOOL_NAME in collectedTools, () => lastStep, gate.stepReads) }),
-    ...(isSlackSummaryTool(collectedTools[TOOL_NAMES.ALERT_SUMMARY]) && { [TOOL_NAMES.ALERT_SUMMARY]: reportAlertSummaryTool({ slack: true }, (summary, msgs, signal) => reviewSummary(context.db, sessionId, model, modelId, summary, restoreContext(msgs, originals), signal, providerOptions, questionStart, gate.stepReads()), () => questionStart, () => lastStep) }),
+    ...(TOOL_NAMES.ALERT_SUMMARY in collectedTools && {
+      [TOOL_NAMES.ALERT_SUMMARY]: reportAlertSummaryTool(
+        { slack: isSlackSummaryTool(collectedTools[TOOL_NAMES.ALERT_SUMMARY]) },
+        (summary, msgs, signal) =>
+          reviewSummary(
+            context.db,
+            sessionId,
+            model,
+            modelId,
+            summary,
+            restoreContext(msgs, originals),
+            signal,
+            providerOptions,
+            questionStart,
+            gate.stepReads(),
+          ),
+        () => questionStart,
+        () => lastStep,
+      ),
+    }),
   };
   const tools = reviewed && gate(reviewed);
 
@@ -344,6 +398,13 @@ async function processLLMStream(
     console.warn(`[chat] Ignoring stale compaction boundary for ${sessionId} (summaryUpTo=${compaction.summaryUpTo}, messages=${messages.length})`);
   }
 
+  // Only prior turns are projected. Current retry and repair steps still
+  // need the private review feedback. Avoid resurrecting earlier drafts.
+  if (checkAnswers) {
+    const start = turnStart(modelInput);
+    if (start > 0) modelInput = [...clientMessages(modelInput.slice(0, start)), ...modelInput.slice(start)];
+  }
+
   // Clock time rides on user turns, not the system prompt, so the prompt stays cacheable.
   const modelMessages = await convertToModelMessages(withSentTimes(modelInput), {
     tools: tools as ToolSet | undefined,
@@ -381,14 +442,18 @@ async function processLLMStream(
   // The nudge is model input only, so the saved reply does not gain a user turn.
   if (repair) modelMessages.push(harnessNote(`Call ${TOOL_NAMES.FINDING} now with the answer to the question.`));
 
+  if (!systemPrompt.includes(DIAGNOSIS)) systemPrompt += "\n\n" + DIAGNOSIS;
+  if (collectedTools?.set_timer && !requireFinding) systemPrompt += `
+When asked to investigate and recheck later, first publish the answer with report_finding. Wait for its successful result, then call set_timer in the next step for the requested follow-ups. For a timer-only request or cancellation, call set_timer directly. The app displays the receipt. End the turn when the request is complete.`;
+  if (checkAnswers) systemPrompt += `
+Use ${new Date(run.referenceTime).toISOString()} as the fixed as-of time. Publish system observations through report_finding.`;
   const cached = withPromptCaching(provider, systemPrompt, providerOptions);
   const maxSteps = collected.maxSteps ?? DEFAULTS.directModeMaxSteps;
   // The repair pass only adds the card, so nothing follows it.
   const lastMessage = messages.at(-1);
   const replySteps = lastMessage?.role === "assistant" ? lastMessage.parts.filter((p) => p.type === "step-start").length : 0;
-  const spent = repair ? 0 : Math.max(0, replySteps - budgetFrom);
-  // The repair pass gets more steps only to fix cards the check sent back.
-  const stepLimit = repair ? 1 + MAX_SEND_BACKS : Math.max(1, maxSteps - spent);
+  const spent = Math.max(0, replySteps - budgetFrom);
+  const stepLimit = Math.max(1, maxSteps - spent);
   const canReport = tools !== undefined && TOOL_NAMES.FINDING in tools;
   // Anthropic extended thinking rejects a forced tool choice; activeTools alone still works.
   const mayForceTool = provider !== "anthropic" || !providerOptions?.anthropic?.thinking;
@@ -400,7 +465,7 @@ async function processLLMStream(
     if (step !== maxSteps - 1) return undefined;
     const names = [...turnToolNames(messages), ...stepToolNames(steps)];
     if (!owesFinding(names)) return undefined;
-    // A chat run is told to end with the card; only the query tools go, nothing is forced.
+    // On the last step, chat can still publish its outstanding answer.
     return requireFinding ? forceCard : { activeTools: [TOOL_NAMES.FINDING] };
   };
   // Ends only this attempt (a silent stream), unlike serverAbort, which is a stop of the whole run.
@@ -415,9 +480,8 @@ async function processLLMStream(
     instructions: cached.instructions,
     messages: modelMessages,
     tools: tools as Parameters<typeof streamText>[0]["tools"],
-    // A question to the person ends the reply; their answer starts the next turn. An accepted card ends a chat reply;
-    // a monitor run still calls its triage and Slack tools after the card.
-    stopWhen: tools ? [isStepCount(stepLimit), hasToolCall(TOOL_NAMES.ASK_USER), ...(repair || !requireFinding ? [cardShown] : [])] : undefined,
+    // Publishing an answer can leave requested work for the agent. Only the card-only repair pass ends there.
+    stopWhen: tools ? [isStepCount(stepLimit), hasToolCall(TOOL_NAMES.ASK_USER), ...(repair ? [cardShown] : [])] : undefined,
     prepareStep: async ({ stepNumber, steps, messages: carried }) => {
       gate.startStep();
       // Masking is idempotent and the returned messages carry forward, so each step masks only what the watermark newly passed.
@@ -432,9 +496,10 @@ async function processLLMStream(
       const added = arrived.length
         ? { messages: [...stepMessages, ...await convertToModelMessages(withSentTimes(arrived), { convertDataPart: () => undefined })] }
         : undefined;
-      lastStep = !!repair || step >= maxSteps - 1;
+      lastStep = stepNumber >= stepLimit - 1;
       const forTools = canReport ? toolsForStep(step, steps) : undefined;
-      const note = canReport && !repair ? budgetNote(step, maxSteps, [...turnToolNames(messages), ...stepToolNames(steps)], requireFinding) : undefined;
+      const names = [...turnToolNames(messages), ...stepToolNames(steps)];
+      const note = canReport && !repair ? budgetNote(step, maxSteps, names, requireFinding) : undefined;
       const withNote = note ? { messages: [...(added?.messages ?? stepMessages), harnessNote(note)] } : added;
       return { messages: stepMessages, ...withNote, ...forTools };
     },
@@ -465,7 +530,7 @@ async function processLLMStream(
   const readEnd = new Promise<void>((r) => { readDone = r; });
 
   const modelStream = toUIMessageStream({
-    stream: result.stream,
+    stream: result.stream.pipeThrough(diagnosticText(checkAnswers ? text => diagnosticOnly(context.db, sessionId, model, modelId, text, attemptAbort.signal, providerOptions) : undefined, !!checkAnswers && canReport, owesFinding(turnToolNames(messages)))),
     tools: tools as ToolSet | undefined,
     sendStart: false,
     originalMessages: messages,
@@ -526,7 +591,9 @@ async function processLLMStream(
 
           const title = sessionTitle(enrichedMessages);
           // A stopped or failed reply gets no repair pass. While one is owed the row stays "streaming"; finalizeSession writes "done".
-          const owesCard = !settled && !failed && !serverAbort.signal.aborted && canReport && requireFinding && !repair && owesFinding(turnToolNames(enrichedMessages));
+          const names = turnToolNames(enrichedMessages);
+          const investigation = !!checkAnswers;
+          const owesCard = !settled && !failed && !serverAbort.signal.aborted && canReport && (requireFinding || investigation) && !repair && owesFinding(names);
           const now = unixNow();
           const packed = encodeMessages([...enrichedMessages, ...(steer?.steered ?? [])]);
 
@@ -555,15 +622,21 @@ async function processLLMStream(
           const afterComplete = repair?.afterComplete ?? collected.afterComplete;
           const finish = () => {
             if (!afterComplete) return;
-            const lastWithText = (role: string) => enrichedMessages.filter((m) => m.role === role && m.parts.some(isTextUIPart)).at(-1);
+            const lastWithText = (role: string) => enrichedMessages.slice(turnStart(enrichedMessages)).filter((m) => m.role === role && m.parts.some(isTextUIPart)).at(-1);
             // The last text part of a reply is its answer; the first can be a note before a tool call.
             const answer = lastWithText("assistant")?.parts.filter(isTextUIPart).at(-1);
             const question = lastWithText("user")?.parts.find(isTextUIPart);
             let lastAssistantText = answer ? answer.text : "";
             // The card is the answer; the first text part is only a note before it.
-            const finding = findingFromMessages(enrichedMessages.slice(turnStart(enrichedMessages)));
+            const turn = enrichedMessages.slice(turnStart(enrichedMessages));
+            const finding = findingFromMessages(turn);
             if (finding) lastAssistantText = findingMarkdown(finding);
-            afterComplete({ lastUserMessage: question ? question.text : "", lastAssistantText, sessionId });
+            const reviewFeedback = turn.flatMap((m) => m.parts.flatMap((p) => {
+              if (p.type !== "tool-report_finding" || p.state !== "output-available") return [];
+              const result = p.output as { problems?: unknown } | undefined;
+              return typeof result?.problems === "string" ? [result.problems] : [];
+            }));
+            afterComplete({ lastUserMessage: question ? question.text : "", lastAssistantText, sessionId, reviewFeedback });
           };
           // A stopped reply is partial; follow-up work (e.g. a monitor's report) waits for a full run.
           if (!failed && !serverAbort.signal.aborted) {
@@ -627,6 +700,7 @@ async function processLLMStream(
   // A dead connection (e.g. after the app was suspended) never errors; without this the run would hold its session for ever.
   // A running tool is silent by nature, so its time does not count.
   const runningTools = new Set<string>();
+  const project = clientStream();
   try {
     while (true) {
       let silence: ReturnType<typeof setTimeout> | undefined;
@@ -668,7 +742,7 @@ async function processLLMStream(
       // Strip providerMetadata — the AI SDK emits it on some event types
       // but its own strictObject schema rejects it on the client side.
       const { providerMetadata: _, ...clean } = v;
-      broadcaster.emit(clean);
+      for (const event of project(clean)) broadcaster.emit(event);
       // A re-run drops only what came after the last saved step.
       if (v.type === "finish-step" && stepSaved) {
         broadcaster.mark();
@@ -709,7 +783,7 @@ async function processLLMStream(
 }
 
 export async function runChatAgent({
-  sessionId, messages: incoming, summary, summaryUpTo, context, collectTools, sessionTitle, retryDelaysMs = [], onFailed, scope, resumed, requireFinding = false,
+  sessionId, messages: incoming, summary, summaryUpTo, context, collectTools, sessionTitle, retryDelaysMs = [], onFailed, scope, resumed, requireFinding = false, referenceTime,
 }: ChatAgentConfig) {
   const [timeText, resolved] = await Promise.all([getCurrentTimeText(context.db), resolveModel(context.db)]);
   const messages = stampSentTime(incoming, timeText);
@@ -748,6 +822,7 @@ export async function runChatAgent({
         set: { messages: packed, status: "streaming", runScope: scope ?? null, resumed: resumed ? 1 : 0, updatedAt: now, ...(resumed ? {} : { activeAt: now }) },
       })
       .run();
+
   } catch (err) {
     broadcaster.finish();
     context.activeStreams.delete(sessionId);
@@ -758,7 +833,7 @@ export async function runChatAgent({
   // Start LLM processing in background — completely decoupled from HTTP lifecycle.
   // If the HTTP response is cancelled (client navigates away), this continues running.
   // The session stays active between attempts, so nothing else starts a run on it.
-  const run: RunConfig = { sessionId, context, broadcaster, serverAbort, collectTools, sessionTitle, model, provider, modelId, providerOptions, compaction: { summary, summaryUpTo }, requireFinding };
+  const run: RunConfig = { referenceTime: referenceTime ?? Date.now(), sessionId, context, broadcaster, serverAbort, collectTools, sessionTitle, model, provider, modelId, providerOptions, compaction: { summary, summaryUpTo }, requireFinding };
   (async () => {
     // Each re-run continues from the last saved step of the attempts before it.
     let history = messages;

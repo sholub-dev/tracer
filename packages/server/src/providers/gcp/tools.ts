@@ -1,8 +1,10 @@
+import { GCP_READ_NAMES } from "@tracer-sh/shared";
 /**
  * GCP tool factories: wraps the MCP server's tools as direct-mode query tools.
  */
 
 import { z } from "zod";
+import { diagnosticRead } from "../../tools/diagnostic-reads.js";
 import { jsonSchema, tool } from "ai";
 import type { ChatToolMemoryContext } from "@tracer-sh/shared";
 import type { ProviderQuery } from "../../agents/chat/query-records.js";
@@ -27,11 +29,7 @@ function withTitleField(schema: any) {
 }
 
 // The read tools the prompt documents. A tool the server lists beyond these never reaches the agent.
-const ALLOWED_TOOLS: ReadonlySet<string> = new Set([
-  "list_log_entries", "list_log_names", "list_buckets", "list_views", "list_sinks", "list_log_scopes",
-  "list_metric_descriptors", "list_time_series", "list_alert_policies", "list_alerts",
-  "list_traces", "get_trace", "list_group_stats",
-]);
+const ALLOWED_TOOLS: ReadonlySet<string> = new Set(GCP_READ_NAMES);
 
 /** The server marks a cut result in its text. */
 const detectTruncation = (text: string) => text.includes("truncated due to") && text.includes("character limit");
@@ -74,7 +72,7 @@ export function createGcpDirectTools(
     const originalExecute = (mcpTool as any).execute.bind(mcpTool);
     const ownsTitle = "title" in ((mcpTool as any).inputSchema?.jsonSchema?.properties ?? {});
 
-    queryTools[name] = tool({
+    queryTools[name] = diagnosticRead(tool({
       description: (mcpTool as any).description ?? name,
       inputSchema: withTitleField((mcpTool as any).inputSchema),
       execute: async (rawInput: any, options?: { abortSignal?: AbortSignal }) => {
@@ -107,7 +105,7 @@ export function createGcpDirectTools(
           }
 
           collectedQueries.push({ query: label, results: content.value });
-          return { parts: [capQuery({ type: "query" as const, query: label, results: content.value })], analysis: formatGcpResult(name, content.value) };
+          return { parts: [capQuery({ type: "query" as const, query: label, results: content.value, observedAt: Date.now() })], analysis: formatGcpResult(name, content.value) };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           // A call that hit the limit may be stuck in a hung subprocess. Closing the client also kills the other running calls, so then only the next ping or run respawns it.
@@ -120,7 +118,7 @@ export function createGcpDirectTools(
         }
       },
       toModelOutput: ({ output }: { output: any }) => toolModelOutput(output),
-    });
+    }));
   }
 
   return buildDirectTools({

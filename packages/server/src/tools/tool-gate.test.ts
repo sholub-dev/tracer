@@ -109,9 +109,68 @@ test("the gate lists the reads that finished in the current step, as the model r
   gate.startStep();
   await Promise.all([tools.lookup.execute({ q: "x" }, { toolCallId: "1" }), tools.plain.execute("p", {}), tools.set_timer.execute(1, {})]);
   assert.deepEqual(gate.stepReads().sort((a, b) => a.toolName.localeCompare(b.toolName)), [
-    { toolName: "lookup", input: { q: "x" }, text: "n=7" },
+    { callId: "1", toolName: "lookup", input: { q: "x" }, text: "n=7" },
     { toolName: "plain", input: "p", text: '{"a":1}' },
   ]);
   gate.startStep();
   assert.deepEqual(gate.stepReads(), []);
+});
+
+test("concurrent chats and widgets share provider slots, while unrelated providers stay independent", async () => {
+  const { providerRead } = await import("./tool-gate.js");
+  const provider = {};
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const busy = Array.from({ length: 4 }, () => providerRead(provider, undefined, () => blocked));
+  const abort = new AbortController();
+  const cancelled = providerRead(provider, abort.signal, async () => assert.fail("cancelled read ran"));
+  abort.abort();
+  await assert.rejects(cancelled, /abort/i);
+  let ran = false;
+  const next = providerRead(provider, undefined, async () => { ran = true; });
+  await providerRead({}, undefined, async () => assert.equal(ran, false));
+  release();
+  await Promise.all([...busy, next]);
+  assert.equal(ran, true);
+});
+
+test("busy provider waiters take no run slots, and independent reads cannot cross a write", async () => {
+  const { providerRead } = await import("./tool-gate.js");
+  const busy = {}, free = {};
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const occupied = Array.from({ length: 4 }, () => providerRead(busy, undefined, () => held));
+  const log: string[] = [];
+  const make = (id: string) => ({ execute: () => { log.push(id); } });
+  const kit = createToolGate(2, new Map([["a", busy], ["b", free]]))({ a: make("a"), b: make("b"), set_timer: make("write") });
+  const calls = [kit.a.execute(), kit.a.execute(), kit.b.execute(), kit.set_timer.execute(), kit.b.execute()];
+  await tick();
+  assert.deepEqual(log, ["b"]);
+  release();
+  await Promise.all([...occupied, ...calls]);
+  assert.deepEqual(log, ["b", "a", "a", "write", "b"]);
+});
+
+test("equivalent pending reads share a single slot but refreshes and changed windows do not", async () => {
+  let calls = 0;
+  const kit = createToolGate(1, new Map([["execute_nrql", {}]]))({
+    execute_nrql: { execute: async (_: unknown) => ({ analysis: String(++calls) }) },
+  });
+  const read = (options = {}) => kit.execute_nrql.execute({ query: "a", ...options });
+  const results = await Promise.all([read(), read({ title: "again" }), read({ shiftWeeks: 1 }), read({ refresh: true })]);
+  assert.equal(calls, 3);
+  assert.match(results[1].analysis, /Same observation/);
+  await read();
+  assert.equal(calls, 4);
+});
+
+test("a same-step write sees both call IDs for a single shared observation", async () => {
+  const gate = createToolGate(1, new Map([["execute_nrql", {}]]));
+  const kit = gate({
+    execute_nrql: { execute: async (_: unknown, _opts: unknown) => ({ analysis: "one" }) },
+    set_timer: { execute: () => gate.stepReads().map(r => r.callId) },
+  });
+  const read = (toolCallId: string) => kit.execute_nrql.execute({ query: "same" }, { toolCallId });
+  const [, , citations] = await Promise.all([read("a"), read("b"), kit.set_timer.execute()]);
+  assert.deepEqual(citations, ["a", "b"]);
 });

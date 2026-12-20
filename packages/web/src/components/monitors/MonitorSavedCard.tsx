@@ -3,7 +3,7 @@ import { AlertCircle, CircleCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { formatValue } from "../../lib/result-utils";
-import { trpc } from "../../lib/trpc";
+import { useRpc } from "../../lib/trpc";
 
 export interface MonitorSavedOutput {
   monitorId?: string;
@@ -18,12 +18,12 @@ export interface MonitorSavedOutput {
 }
 
 export const MonitorSavedCard = memo(function MonitorSavedCard({ output, fresh }: { output: MonitorSavedOutput; fresh: boolean }) {
-  const utils = trpc.useUtils();
+  const utils = useRpc();
   const { monitorId } = output;
   // Always refetch: the part can mount with its output already set, even for a save that just happened.
   useEffect(() => {
     if (!monitorId) return;
-    void utils.monitors.list.invalidate().then(() => {
+    void utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter()).then(() => {
       // Only new cards are worth scrolling to; updates change in place.
       if (fresh && output.created) document.getElementById(`monitor-${monitorId}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });

@@ -1,37 +1,15 @@
-import { useEffect, useState } from "react";
+import { createContext, useEffect, useState } from "react";
 import type { RefObject } from "react";
 import { cn } from "@/lib/utils";
 import { scrollUnderHeader } from "@/lib/hooks";
 
-const SELECTOR = 'section[aria-label="Analysis"]';
+export const SummaryRegistry = createContext<((el: HTMLElement) => () => void) | undefined>(undefined);
 // The sticky session header height, so a section under it does not count as visible.
 const TOP_OFFSET = 56;
 
 /** Phone-only tabs on the right edge; each one scrolls the transcript to one analysis summary. */
-export function SummaryTabs({ scrollRef, contentRef }: { scrollRef: RefObject<HTMLDivElement | null>; contentRef: RefObject<HTMLDivElement | null> }) {
-  const [sections, setSections] = useState<HTMLElement[]>([]);
+export function SummaryTabs({ scrollRef, sections }: { scrollRef: RefObject<HTMLDivElement | null>; sections: HTMLElement[] }) {
   const [active, setActive] = useState(0);
-
-  useEffect(() => {
-    const content = contentRef.current;
-    if (!content) return;
-    const sync = () => {
-      const next = Array.from(content.querySelectorAll<HTMLElement>(SELECTOR));
-      setSections((prev) => (prev.length === next.length && prev.every((el, i) => el === next[i]) ? prev : next));
-    };
-    sync();
-    // A streaming reply mutates the DOM on every token; one scan per frame is enough.
-    let frame = 0;
-    const mo = new MutationObserver(() => {
-      if (!frame) frame = requestAnimationFrame(() => { frame = 0; sync(); });
-    });
-    mo.observe(content, { childList: true, subtree: true });
-    return () => {
-      mo.disconnect();
-      cancelAnimationFrame(frame);
-    };
-  }, [contentRef]);
-
   useEffect(() => {
     const root = scrollRef.current;
     if (!root || sections.length === 0) return;

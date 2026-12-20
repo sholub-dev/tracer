@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Brain, FileText, Minus, Pencil, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -6,7 +7,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { usePolling } from "../../lib/hooks";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { COLUMN } from "../chat/Transcript";
 import { ConfirmDialog } from "../common/ConfirmDialog";
 import { MoreActionsMenu } from "../common/MoreActionsMenu";
@@ -18,9 +19,10 @@ const MEMORY_OPS = {
   delete: { icon: Minus, verb: "Deleted" },
 } as const;
 
-function MemoryBadge({ sessionId, streaming, onCostDataReady }: { sessionId: string; streaming: boolean; onCostDataReady?: () => void }) {
-  const utils = trpc.useUtils();
-  const memOps = trpc.memory.bySession.useQuery({ sessionId });
+function MemoryBadge({ sessionId, streaming }: { sessionId: string; streaming: boolean }) {
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const memOps = useQuery(trpc.memory.bySession.queryOptions({ sessionId }));
   const allOps = memOps.data;
 
   // Started/completed counts cover concurrent memory agents.
@@ -47,18 +49,13 @@ function MemoryBadge({ sessionId, streaming, onCostDataReady }: { sessionId: str
   // Refetch once when streaming ends, to pick up the "started" marker.
   const prevStreaming = useRef(streaming);
   useEffect(() => {
-    if (prevStreaming.current && !streaming) utils.memory.bySession.invalidate({ sessionId });
+    if (prevStreaming.current && !streaming) utils.cache.invalidateQueries(utils.trpc.memory.bySession.queryFilter({ sessionId }));
     prevStreaming.current = streaming;
   }, [streaming, sessionId, utils]);
 
-  const prevAgentDone = useRef(false);
-  useEffect(() => {
-    if (!prevAgentDone.current && agentDone) onCostDataReady?.();
-    prevAgentDone.current = agentDone;
-  }, [agentDone, onCostDataReady]);
 
   const shouldPoll = !streaming && !agentDone && !timedOut && memOps.status === "success" && (allOps?.length ?? 0) > 0;
-  usePolling(() => utils.memory.bySession.invalidate({ sessionId }), 3_000, shouldPoll);
+  usePolling(() => utils.cache.invalidateQueries(utils.trpc.memory.bySession.queryFilter({ sessionId })), 3_000, shouldPoll);
 
   if (!displayOps.length) return null;
   const stalled = timedOut && !agentDone;
@@ -120,7 +117,6 @@ interface SessionHeaderProps {
   onCopyText: () => void;
   onDelete: () => void;
   onTitleClick?: () => void;
-  onCostDataReady?: () => void;
   /** Rendered under the header row, inside the sticky bar (compaction banner). */
   children?: ReactNode;
 }
@@ -139,7 +135,6 @@ export function SessionHeader({
   onCopyText,
   onDelete,
   onTitleClick,
-  onCostDataReady,
   children,
 }: SessionHeaderProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -175,7 +170,7 @@ export function SessionHeader({
             </p>
           )}
         </div>
-        {!readOnly && <MemoryBadge sessionId={chatId} streaming={streaming} onCostDataReady={onCostDataReady} />}
+        {!readOnly && <MemoryBadge sessionId={chatId} streaming={streaming} />}
         {showPostMortem && (
           <Tooltip>
             <TooltipTrigger asChild>

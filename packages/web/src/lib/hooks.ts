@@ -1,12 +1,14 @@
+import { useQuery, useQueries, useMutation } from "@tanstack/react-query";
+import { heldQueues, saveDraft } from "./drafts";
 import { useMemo, useRef, useState, useEffect, useCallback } from "react";
 import { toast } from "sonner";
-import { trpc } from "./trpc";
+import { useTRPC, useRpc } from "./trpc";
 import { AVAILABLE_MODELS } from "./models";
 import { WEB_CONFIG } from "./config";
 import { IS_IOS } from "./platform";
-import { RESUME_EVENT, useOnResume } from "./resume";
+import { useOnResume } from "./resume";
 
-const rowsOf = (content: HTMLElement) => content.querySelectorAll<HTMLElement>("[data-role]");
+const lastRow = (content: HTMLElement) => content.querySelector<HTMLElement>("[data-last-row]");
 
 /**
  * Chat scroll that follows content growth; any upward scroll pauses it until the bottom is reached again. A new
@@ -20,7 +22,7 @@ export function useChatScroll(mountKey?: unknown) {
   const shouldAutoScroll = useRef(true);
   const anchor = useRef<(() => Element | null | undefined) | null>(null);
   // Rows whose summary was already seen, by position: a remounted row is not a new answer.
-  const seenSummaries = useRef(new Set<number>());
+  const seenSummaries = useRef(new WeakSet<Element>());
   const [isAtBottom, setIsAtBottom] = useState(true);
 
   const scrollToBottom = useCallback((opts?: { animation?: "instant" | "smooth" }) => {
@@ -51,7 +53,7 @@ export function useChatScroll(mountKey?: unknown) {
   const scrollToLastMessage = useCallback(() => {
     shouldAutoScroll.current = false;
     anchor.current = () => {
-      const last = contentRef.current && [...rowsOf(contentRef.current)].at(-1);
+      const last = contentRef.current && lastRow(contentRef.current);
       return last?.querySelector("[data-summary]") ?? last;
     };
     holdAnchor();
@@ -97,15 +99,12 @@ export function useChatScroll(mountKey?: unknown) {
     const el = contentRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => {
-      const rows = rowsOf(el);
-      const seen = seenSummaries.current;
-      for (const index of seen) if (index >= rows.length) seen.delete(index);
-      const last = rows.length - 1;
-      const fresh = last >= 0 && !seen.has(last) && rows[last].querySelector("[data-summary]");
-      if (fresh) seen.add(last);
+      const last = lastRow(el);
+      const fresh = last && !seenSummaries.current.has(last) && last.querySelector("[data-summary]");
+      if (fresh) seenSummaries.current.add(last);
       if (fresh && shouldAutoScroll.current && !anchor.current) {
         shouldAutoScroll.current = false;
-        anchor.current = () => rowsOf(el)[last]?.querySelector("[data-summary]");
+        anchor.current = () => fresh.isConnected ? fresh : null;
       }
       if (anchor.current) holdAnchor();
       else if (shouldAutoScroll.current) scrollToBottom();
@@ -174,64 +173,23 @@ export function usePolling(
   }, [enabled, intervalMs, immediate]);
 }
 
-/** Keeps session-derived queries fresh from the server's session change stream; bursts are coalesced. */
-export function useSessionLiveUpdates() {
-  const utils = trpc.useUtils();
-  const pending = useRef(new Set<string>());
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const connected = useRef(false);
-
-  const invalidateLists = useCallback(() => {
-    utils.sessions.list.invalidate();
-    utils.monitors.builderChats.invalidate();
-    utils.monitors.triggers.invalidate();
-    utils.monitors.list.invalidate();
-  }, [utils]);
-
-  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); timer.current = null; }, []);
-
-  trpc.sessions.onChange.useSubscription(undefined, {
-    // Also fires on every reconnect, covering changes missed while disconnected.
-    onStarted: () => {
-      // A reconnect means the server may have restarted: a run's own connection can hang without ending, so open views re-check.
-      if (connected.current) window.dispatchEvent(new Event(RESUME_EVENT));
-      connected.current = true;
-      invalidateLists();
-      utils.sessions.getTitle.invalidate();
-      utils.sessions.timer.invalidate();
-      utils.sessions.getCost.invalidate();
-      utils.update.check.invalidate();
-    },
-    onData: ({ id }) => {
-      pending.current.add(id);
-      timer.current ??= setTimeout(() => {
-        timer.current = null;
-        invalidateLists();
-        for (const sessionId of pending.current) {
-          utils.sessions.getTitle.invalidate({ id: sessionId });
-          utils.sessions.timer.invalidate({ id: sessionId });
-          utils.sessions.getCost.invalidate({ id: sessionId });
-        }
-        pending.current.clear();
-      }, WEB_CONFIG.sessionEventCoalesceMs);
-    },
-  });
-}
-
 /** Deletes a session and refreshes every list that can show it; `noun` names it in the toasts. */
 export function useDeleteSession({ noun = "investigation", onDeleted }: { noun?: string; onDeleted?: (id: string) => void } = {}) {
-  const utils = trpc.useUtils();
-  const mutation = trpc.sessions.delete.useMutation({
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const mutation = useMutation(trpc.sessions.delete.mutationOptions({
     onSuccess: (_, { id }) => {
-      utils.sessions.list.invalidate();
-      utils.monitors.triggers.invalidate();
-      utils.monitors.list.invalidate();
-      utils.monitors.builderChats.invalidate();
+      saveDraft(id);
+      heldQueues.delete(id);
+      utils.cache.invalidateQueries(utils.trpc.sessions.list.queryFilter());
+      utils.cache.invalidateQueries(utils.trpc.monitors.triggers.queryFilter());
+      utils.cache.invalidateQueries(utils.trpc.monitors.list.queryFilter());
+      utils.cache.invalidateQueries(utils.trpc.monitors.builderChats.queryFilter());
       toast(`${noun.charAt(0).toUpperCase()}${noun.slice(1)} deleted`);
       onDeleted?.(id);
     },
     onError: (err) => toast.error(`Couldn't delete the ${noun}`, { description: err.data?.code === "CONFLICT" ? err.message : undefined }),
-  });
+  }));
   return (id: string) => mutation.mutate({ id });
 }
 
@@ -265,29 +223,32 @@ export function useEscapeToStop(active: boolean, onStop: () => void) {
 
 /** Polled gcloud auth status, shared by the GCP project picker and the Vertex card. */
 export function useGcpAuthStatus() {
-  return trpc.provider.gcpAuthStatus.useQuery(undefined, {
+  const trpc = useTRPC();
+  return useQuery(trpc.provider.gcpAuthStatus.queryOptions(undefined, {
     refetchInterval: WEB_CONFIG.gcpAuthPollMs,
     // The iOS app has no gcloud credentials to read.
     enabled: !IS_IOS,
-  });
+  }));
 }
 
 /** Refreshes everything a provider config change touches. */
 export function useInvalidateProviders() {
-  const utils = trpc.useUtils();
-  return () => {
-    utils.provider.list.invalidate();
-    utils.provider.getConfigs.invalidate();
-    utils.provider.ping.invalidate();
+  const utils = useRpc();
+  return (_?: unknown, input?: string | { type: string }) => {
+    const type = typeof input === "string" ? input : input?.type;
+    utils.cache.invalidateQueries(utils.trpc.provider.list.queryFilter());
+    utils.cache.invalidateQueries(utils.trpc.provider.getConfigs.queryFilter());
+    if (type) utils.cache.invalidateQueries(utils.trpc.provider.ping.queryFilter({ type }));
   };
 }
 
 /** GCP projects as select options; `enabled` defers the fetch until a picker opens. */
 export function useGcpProjectOptions(enabled = true) {
-  const { data, isLoading } = trpc.provider.listGcpProjects.useQuery(undefined, {
+  const trpc = useTRPC();
+  const { data, isLoading } = useQuery(trpc.provider.listGcpProjects.queryOptions(undefined, {
     staleTime: WEB_CONFIG.gcpProjectsStaleTimeMs,
     enabled,
-  });
+  }));
   const options = useMemo(
     () =>
       (data ?? []).map((p) => ({
@@ -302,9 +263,10 @@ export function useGcpProjectOptions(enabled = true) {
 
 /** Returns the set of LLM provider names that are configured (API key, or Vertex project). */
 export function useConfiguredProviders(): Set<string> {
-  const { data: anthropicKey } = trpc.settings.getApiKey.useQuery("anthropic");
-  const { data: googleKey } = trpc.settings.getApiKey.useQuery("google");
-  const { data: vertexConfig } = trpc.settings.getVertexConfig.useQuery();
+  const trpc = useTRPC();
+  const { data: anthropicKey } = useQuery(trpc.settings.getApiKey.queryOptions("anthropic"));
+  const { data: googleKey } = useQuery(trpc.settings.getApiKey.queryOptions("google"));
+  const { data: vertexConfig } = useQuery(trpc.settings.getVertexConfig.queryOptions());
   return useMemo(() => {
     const s = new Set<string>();
     if (anthropicKey) s.add("anthropic");
@@ -319,12 +281,13 @@ export function useAvailableModels(): {
   models: Array<{ provider: string; modelId: string }>;
   isLoading: boolean;
 } {
+  const trpc = useTRPC();
   const configured = useConfiguredProviders();
   const vertexEnabled = configured.has("google-vertex");
-  const { data: vertexModels, isLoading: vertexLoading } = trpc.provider.listVertexModels.useQuery(
+  const { data: vertexModels, isLoading: vertexLoading } = useQuery(trpc.provider.listVertexModels.queryOptions(
     undefined,
     { enabled: vertexEnabled },
-  );
+  ));
   const models = useMemo(() => {
     const staticModels = AVAILABLE_MODELS.filter((m) => configured.has(m.provider));
     const vertex = vertexEnabled
@@ -377,21 +340,27 @@ export function usePersistedState<T>(key: string, initial: T): [T, (value: T) =>
 }
 
 
-/**
- * Data-source status for every screen, from one shared query, so two screens never disagree.
- * A failed check repeats until it passes; a passing one repeats while the page is visible
- * (react-query pauses the timer in hidden tabs and refetches on becoming visible or online).
- * `fresh` checks again on each mount; an iOS app resume checks too.
- */
+// Query each configured source independently so one slow probe cannot hide another source.
 export function useProviderPings({ fresh = false } = {}) {
-  const failed = (data: { ok: boolean }[] | undefined) => !!data?.some((p) => !p.ok);
-  const query = trpc.provider.ping.useQuery(undefined, {
-    refetchOnMount: (query) => (fresh || failed(query.state.data) ? "always" : true),
+  const trpc = useTRPC();
+  const configs = useQuery(trpc.provider.getConfigs.queryOptions());
+  const utils = useRpc();
+  const sources = configs.data?.filter(c => ["newrelic", "posthog", "gcp"].includes(c.type)) ?? [];
+  const checks = useQueries({ queries: sources.map(({ type }) => trpc.provider.ping.queryOptions({ type }, {
+    staleTime: fresh ? 1000 : 3000,
     refetchOnWindowFocus: true,
-    refetchOnReconnect: "always",
-    refetchInterval: (query) => (failed(query.state.data) ? WEB_CONFIG.providerRetryMs : WEB_CONFIG.providerRecheckMs),
-    refetchIntervalInBackground: false,
-  });
-  useOnResume(() => void query.refetch({ cancelRefetch: false }));
-  return query;
+    refetchInterval: q => q.state.data?.some(p => !p.ok) ? WEB_CONFIG.providerRetryMs : WEB_CONFIG.providerRecheckMs,
+  })) });
+  useOnResume(() => checks.forEach(check => void check.refetch({ cancelRefetch: false })));
+  const pending = sources.filter((_, i) => checks[i].isPending).map(s => s.type);
+  const rows = checks.flatMap(q => q.data ?? []);
+  const isError = configs.isError || checks.some(q => q.isError);
+  const refetch = async () => {
+    if (!configs.data) return configs.refetch();
+    await Promise.all(sources.map(async ({ type }) => {
+      const result = await utils.client.provider.ping.query({ type, fresh: true }).catch(() => null);
+      if (result) utils.cache.setQueryData(utils.trpc.provider.ping.queryKey({ type }), result);
+    }));
+  };
+  return { data: !configs.data || (!rows.length && (pending.length || isError)) ? undefined : rows, pending, isError, refetch };
 }

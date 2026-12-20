@@ -1,3 +1,4 @@
+import { recordOnce } from "../lib/receipts.js";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { z } from "zod";
 import { tool, type Tool } from "ai";
@@ -6,7 +7,7 @@ import type { Db } from "../db/driver.js";
 import { chatSessions, sessionTimers } from "../db/schema.js";
 import { CONFIG } from "../config.js";
 import { formatLocalTime, getTimezone } from "../lib/current-context.js";
-import { sessionChanged } from "../lib/session-events.js";
+import { changed } from "../lib/session-events.js";
 
 const NOTE_MAX_CHARS = 2000;
 
@@ -29,18 +30,21 @@ export function setTimerTool(db: Db, sessionId: string, monitor = false): Tool<T
       checks: z.number().int().positive().optional().describe("Total future checks. Defaults to one. Repeat only on explicit request."),
       message: z.string().optional().describe(`What to recheck, including the requested scope. No customer data or advice. At most ${NOTE_MAX_CHARS} characters.`),
     }),
-    execute: async ({ minutes, message = "", checks = 1 }) => {
+    execute: async ({ minutes, message = "", checks = 1 }, options) => {
       if (minutes === 0) {
-        await db.delete(sessionTimers).where(eq(sessionTimers.sessionId, sessionId)).run();
-        sessionChanged(sessionId);
-        return { cancelled: true };
+        const result = await recordOnce(db, sessionId, options, { minutes }, async tx => {
+          await tx.delete(sessionTimers).where(eq(sessionTimers.sessionId, sessionId)).run();
+          return { cancelled: true as const };
+        });
+        changed("timer", sessionId);
+        return result;
       }
       if (monitor && (minutes < CONFIG.timerMinMinutes || minutes > CONFIG.timerMaxMinutes)) {
         return { error: `minutes must be 0 or ${CONFIG.timerMinMinutes} to ${CONFIG.timerMaxMinutes}` };
       }
       if (protectedText(message) || suggestsFix(message)) return { error: "Use a diagnostic note without private data or advice." };
       if (message.length > NOTE_MAX_CHARS) return { error: `message must be at most ${NOTE_MAX_CHARS} characters` };
-      const session = await db.select({ createdAt: chatSessions.createdAt }).from(chatSessions).where(eq(chatSessions.id, sessionId)).get();
+      const session = await db.select({ createdAt: chatSessions.createdAt, scope: chatSessions.runScope }).from(chatSessions).where(eq(chatSessions.id, sessionId)).get();
       if (!session) return { error: "This session no longer exists" };
       const limit = session.createdAt + CONFIG.timerMaxAfterSessionSeconds;
       if (monitor && checks > 1) return { error: "Monitor rechecks use a single timer." };
@@ -53,11 +57,14 @@ export function setTimerTool(db: Db, sessionId: string, monitor = false): Tool<T
       if (monitor && end > limit) {
         return { error: `Too late: follow-ups must fire within ${CONFIG.timerMaxAfterSessionSeconds / 3600}h of the session start (by ${formatLocalTime(limit, zone)})` };
       }
-      const row = { fireAt, setAt, note: message.trim(), repeatSeconds: checks > 1 ? interval : null, lastAt: checks > 1 ? end : null };
-      await db.insert(sessionTimers).values({ sessionId, ...row })
-        .onConflictDoUpdate({ target: sessionTimers.sessionId, set: row }).run();
-      sessionChanged(sessionId);
-      return { dueAt: formatLocalTime(fireAt, zone), ...(checks > 1 && { checks }) };
+      const row = { fireAt, scheduledAt: fireAt, scope: session.scope, setAt, note: message.trim(), repeatSeconds: checks > 1 ? interval : null, lastAt: checks > 1 ? end : null };
+      const result = await recordOnce(db, sessionId, options, { minutes, checks }, async tx => {
+        await tx.insert(sessionTimers).values({ sessionId, ...row })
+          .onConflictDoUpdate({ target: sessionTimers.sessionId, set: row }).run();
+        return { dueAt: formatLocalTime(fireAt, zone), ...(checks > 1 && { checks }) };
+      });
+      changed("timer", sessionId);
+      return result;
     },
   });
 }

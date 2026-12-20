@@ -28,13 +28,16 @@ export function buildRules({ extraRules = [] }: { extraRules?: string[] } = {}) 
   return [DIAGNOSIS, ...extraRules].join("\n");
 }
 
+const UNMETERED = "Continue while another read can materially improve the answer. Change course if repeated reads stop yielding evidence.";
+const stepInstruction = (max: number) => max > 0 ? `You have a maximum of ${max} steps.` : UNMETERED;
+
 export function buildAnalysisSection(maxSteps: number) {
   return `## Response Format
 Answer simple conversational follow-ups directly. Use begin_analysis for an optional second opinion.
 Before answering, ask what a developer would ask next. If a measured regression is still unexplained, follow it with the available tools. Publish the investigated answer once with report_finding. Cite exact query titles for the observations. For changes over time, select the most informative time series in trend and describe the onset or peak. Cite the comparison or breakdown that best explains the finding. Explain important exceptions, including recent changes. The app renders the cited data. Address review feedback with evidence.
 ${PLAIN_LANGUAGE}
 
-You have a maximum of ${maxSteps} steps.`;
+${stepInstruction(maxSteps)}`;
 }
 
 export function buildUnifiedModePrompt(providerFragments: string[], maxSteps: number) {
@@ -42,7 +45,7 @@ export function buildUnifiedModePrompt(providerFragments: string[], maxSteps: nu
 }
 
 export function applyStepBudget(prompt: string, maxSteps: number) {
-  return prompt.replace(/maximum of \d+ steps/g, `maximum of ${maxSteps} steps`);
+  return prompt.replace(UNMETERED, stepInstruction(maxSteps)).replace(/You have a maximum of \d+ steps[.]?/g, stepInstruction(maxSteps));
 }
 
 export function buildNoProviderPrompt(extraFragments: string[] = []) {

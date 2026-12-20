@@ -50,3 +50,24 @@ export function csvBlock(
   }
   return `${hdr}\n${lines.join("\n")}${rowCut}${rowsShown < totalRows ? opts.cut(rowsShown, totalRows) : ""}`;
 }
+
+// Move repeated primitive fields into one typed header only when it saves substantial space.
+// Leave small, irregular and all-constant tables readable as ordinary CSV.
+export function compactTable(rows: Record<string, unknown>[], keys: string[], format: (value: unknown) => string, cut: (shown: number, total: number) => string, uncut = false): string {
+  const first = rows[0];
+  const common = rows.length < 4 || uncut ? [] : keys.filter(k => {
+    const value = first[k];
+    return (value === null || ["string", "number", "boolean"].includes(typeof value)) &&
+      String(value).length <= MAX_CELL_CHARS && rows.every(row => Object.hasOwn(row, k) && Object.is(row[k], value));
+  });
+  let prefix = "";
+  if (common.length && common.length < keys.length) {
+    const header = "All rows share " + JSON.stringify(Object.fromEntries(common.map(k => [k, first[k]]))) + "\n";
+    const saved = common.reduce((n, k) => n + 1 + format(first[k]).length, 0) * rows.length;
+    if (header.length < MAX_RESULT_CHARS / 4 && saved > header.length * 2) {
+      prefix = header;
+      keys = keys.filter(k => !common.includes(k));
+    }
+  }
+  return prefix + csvBlock(keys, rows.map(row => () => keys.map(k => format(row[k]))), { cut, uncut });
+}

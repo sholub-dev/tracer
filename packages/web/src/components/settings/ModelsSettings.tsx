@@ -1,3 +1,4 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { useId, useState, type ReactNode } from "react";
 import { Loader2, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
@@ -9,7 +10,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrig
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { cn } from "@/lib/utils";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { IS_IOS } from "../../lib/platform";
 import { useAvailableModels, useConfiguredProviders, useGcpAuthStatus, useInvalidateProviders } from "../../lib/hooks";
 import { AVAILABLE_MODELS, effectivePrices, groupModelsByProvider, modelKey, llmProviderLabel } from "../../lib/models";
@@ -35,16 +36,17 @@ export function ModelsSettings() {
 }
 
 function ModelRow() {
-  const utils = trpc.useUtils();
+  const trpc = useTRPC();
+  const utils = useRpc();
   const invalidateProviders = useInvalidateProviders();
-  const { data: chatModel } = trpc.settings.getChatModel.useQuery();
-  const save = trpc.settings.saveChatModel.useMutation({
+  const { data: chatModel } = useQuery(trpc.settings.getChatModel.queryOptions());
+  const save = useMutation(trpc.settings.saveChatModel.mutationOptions({
     onSuccess: () => {
-      utils.settings.getChatModel.invalidate();
+      utils.cache.invalidateQueries(utils.trpc.settings.getChatModel.queryFilter());
       invalidateProviders();
     },
     onError: (e) => toast.error(e.message),
-  });
+  }));
   const { models, isLoading } = useAvailableModels();
 
   if (!chatModel) return <Row label="Investigation model" control={<Skeleton className="h-9 w-56" />} />;
@@ -105,10 +107,11 @@ function ModelRow() {
 }
 
 function ApiKeyRow({ type, label, note }: { type: "anthropic" | "google"; label: string; note?: ReactNode }) {
-  const utils = trpc.useUtils();
-  const { data: existing, isLoading } = trpc.settings.getApiKey.useQuery(type);
-  const saveKey = trpc.settings.saveApiKey.useMutation({ onSuccess: () => utils.settings.getApiKey.invalidate(type) });
-  const removeKey = trpc.settings.removeApiKey.useMutation({ onSuccess: () => utils.settings.getApiKey.invalidate(type) });
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const { data: existing, isLoading } = useQuery(trpc.settings.getApiKey.queryOptions(type));
+  const saveKey = useMutation(trpc.settings.saveApiKey.mutationOptions({ onSuccess: () => utils.cache.invalidateQueries(utils.trpc.settings.getApiKey.queryFilter(type)) }));
+  const removeKey = useMutation(trpc.settings.removeApiKey.mutationOptions({ onSuccess: () => utils.cache.invalidateQueries(utils.trpc.settings.getApiKey.queryFilter(type)) }));
 
   if (isLoading) return <Row label={label} control={<Skeleton className="h-8 w-40" />} />;
 
@@ -140,15 +143,16 @@ function ApiKeyRow({ type, label, note }: { type: "anthropic" | "google"; label:
 }
 
 function VertexRow() {
-  const utils = trpc.useUtils();
-  const { data: existing, isLoading } = trpc.settings.getVertexConfig.useQuery();
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const { data: existing, isLoading } = useQuery(trpc.settings.getVertexConfig.queryOptions());
   const auth = useGcpAuthStatus();
   const invalidate = () => {
-    utils.settings.getVertexConfig.invalidate();
-    utils.provider.listVertexModels.invalidate();
+    utils.cache.invalidateQueries(utils.trpc.settings.getVertexConfig.queryFilter());
+    utils.cache.invalidateQueries(utils.trpc.provider.listVertexModels.queryFilter());
   };
-  const saveConfig = trpc.settings.saveVertexConfig.useMutation({ onSuccess: invalidate });
-  const removeConfig = trpc.settings.removeVertexConfig.useMutation({ onSuccess: invalidate });
+  const saveConfig = useMutation(trpc.settings.saveVertexConfig.mutationOptions({ onSuccess: invalidate }));
+  const removeConfig = useMutation(trpc.settings.removeVertexConfig.mutationOptions({ onSuccess: invalidate }));
   const busy = saveConfig.isPending || removeConfig.isPending;
 
   if (isLoading) return <Row label="Vertex AI" control={<Skeleton className="h-8 w-40" />} />;

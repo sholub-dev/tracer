@@ -1,5 +1,8 @@
-import { Streamdown } from "streamdown";
+import { lazy, Suspense } from "react";
 import { cn } from "@/lib/utils";
+
+export const preloadMarkdown = () => import("streamdown");
+const Streamdown = lazy(() => preloadMarkdown().then(({ Streamdown }) => ({ default: Streamdown })));
 
 // Module-level so Streamdown's memo sees stable props and skips re-rendering unchanged parts.
 const CONTROLS = { code: true } as const;
@@ -38,7 +41,9 @@ export function Markdown({ text, isAnimating = false, className }: { text: strin
   return (
     // Long unbroken tokens (class names, ids, URLs) would otherwise run past the edge on a phone.
     <div className={cn("[overflow-wrap:break-word]", className)}>
-      <Streamdown isAnimating={isAnimating} controls={CONTROLS} linkSafety={LINK_SAFETY} components={COMPONENTS}>{text}</Streamdown>
+      <Suspense fallback={<span data-capture-pending className="whitespace-pre-wrap">{text}</span>}>
+        <Streamdown isAnimating={isAnimating} controls={CONTROLS} linkSafety={LINK_SAFETY} components={COMPONENTS}>{text}</Streamdown>
+      </Suspense>
     </div>
   );
 }

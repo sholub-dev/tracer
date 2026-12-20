@@ -10,7 +10,7 @@ const PERMANENT_TYPES = /invalid_request|authentication|permission|not_found|req
 export function isTransientError(err: unknown): boolean {
   for (let current = err, depth = 0; current != null && typeof current === "object" && depth < 5; depth++) {
     const e = current as { name?: unknown; reason?: unknown; isRetryable?: unknown; statusCode?: unknown; status?: unknown; type?: unknown; cause?: unknown; lastError?: unknown };
-    if (e.name === "AbortError") return false;
+    if (e.name === "AbortError" || e.name === "NoProgressError") return false;
     // The AI SDK gives up on retryable errors with a RetryError that has no status or cause.
     if (e.reason === "maxRetriesExceeded") return true;
     if (e.isRetryable === true) return true;

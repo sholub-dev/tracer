@@ -22,8 +22,13 @@ export class PosthogProvider extends BaseProvider {
   }
 
   async executeRawQuery(query: string, signal?: AbortSignal): Promise<unknown> {
+    return (await this.executeHogql(query, signal)).rows;
+  }
+
+  async executeHogql(query: string, signal?: AbortSignal) {
     // A HogQL query that timed out is expensive: running it again would time out again.
-    return rowsToObjects(await this.client.query(query, { retry: false, signal }));
+    const response = await this.client.query(query, { retry: false, signal });
+    return { rows: rowsToObjects(response), truncated: !!(response.hasMore || response.has_more || response.truncated) };
   }
 
   getChatTools(options: ChatToolOptions): ProviderToolKit {

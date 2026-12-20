@@ -113,3 +113,25 @@ test("saved and streamed answers retain only recognized fields from the reviewed
     assert.match(JSON.stringify(response), /5 errors/);
   }
 });
+
+test("only private replay retains a reviewed tool's provider signature", () => {
+  const messages = [{ id, role: "assistant", parts: [{
+    type: "tool-report_finding", toolCallId: id, state: "output-available", input: published,
+    output: { recorded: true }, callProviderMetadata: { google: { thoughtSignature: "opaque" } },
+  }] }] as UIMessage[];
+  assert.doesNotMatch(JSON.stringify(clientMessages(messages)), /opaque/);
+  assert.match(JSON.stringify(clientMessages(messages, { forModel: true })), /opaque/);
+});
+
+test("read signatures stay in model replay and out of public events and history", () => {
+  const signature = { google: { thoughtSignature: "opaque" } };
+  const event = { type: "tool-input-available", toolName: "read_snapshot", toolCallId: id, input: {}, providerMetadata: signature };
+  const messages = [{ id, role: "assistant", parts: [{
+    type: "tool-read_snapshot", toolCallId: id, state: "output-available", input: {}, output: { count: 42 },
+    callProviderMetadata: signature, resultProviderMetadata: signature,
+  }] }] as UIMessage[];
+  assert.doesNotMatch(JSON.stringify(clientStream()(event)), /opaque/);
+  assert.doesNotMatch(JSON.stringify(clientMessages(messages)), /opaque/);
+  assert.match(JSON.stringify(clientMessages(messages)), /42/);
+  assert.match(JSON.stringify(clientMessages(messages, { forModel: true })), /opaque/);
+});

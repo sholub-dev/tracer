@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { UIMessage } from "ai";
 import { eq } from "drizzle-orm";
 import Database from "better-sqlite3-multiple-ciphers";
 import { createNodeDb } from "../db/node-db.js";
@@ -8,6 +9,8 @@ import type { Db } from "../db/driver.js";
 import { appSettings, chatSessions, providerConfigs, memoryOperations, monitors, monitorTriggers, syncRows, toolMemories } from "../db/schema.js";
 import { exportSnapshot, FORMAT, importSnapshot } from "./snapshot.js";
 import { exportSyncPayload, mergeSyncPayload } from "./sync.js";
+import { observationStore } from "../lib/observations.js";
+import { encodeMessages } from "../lib/messages-codec.js";
 import { failedWindowEnds } from "../monitors/store.js";
 
 async function freshDb() {
@@ -72,6 +75,34 @@ test("a new row travels; the later edit wins; an older edit loses", async () => 
   await sync(a.db, b.db);
   assert.equal((await a.db.select().from(chatSessions).where(eq(chatSessions.id, "s1")).get())?.title, "B edit");
   assert.equal((await b.db.select().from(chatSessions).where(eq(chatSessions.id, "s1")).get())?.title, "B edit");
+});
+
+test("sync preserves local evidence for unchanged turns and revokes it when a turn is removed", async () => {
+  const { a, b } = await pair();
+  const store = observationStore(a.db, "s1", new Set(["query"]), []);
+  const output = { parts: [{ results: [{ count: 42 }] }] };
+  await store.save("query", {}, output, "read");
+  const reply: UIMessage = { id: "reply", role: "assistant", parts: [
+    { type: "tool-query", toolCallId: "read", state: "output-available", input: {}, output },
+  ] };
+  const messages = encodeMessages([reply]);
+  await a.db.update(chatSessions).set({ messages }).run();
+  await stamp(a.db, "chat_sessions", "s1", T0);
+  await sync(a.db, b.db);
+  assert.equal(b.sqlite.prepare("SELECT count(*) FROM chat_observations").pluck().get(), 0);
+  await b.db.update(chatSessions).set({ title: "Renamed" }).run();
+  await stamp(b.db, "chat_sessions", "s1", T0 + 1);
+  await sync(a.db, b.db);
+  assert.deepEqual((await store.get("read"))?.rows, [{ count: 42 }]);
+  const followUp = encodeMessages([reply, { id: "next", role: "user", parts: [{ type: "text", text: "When?" }] }]);
+  await b.db.update(chatSessions).set({ messages: followUp }).run();
+  await stamp(b.db, "chat_sessions", "s1", T0 + 2);
+  await sync(a.db, b.db);
+  assert.deepEqual((await store.get("read"))?.rows, [{ count: 42 }]);
+  await b.db.update(chatSessions).set({ messages: "[]" }).run();
+  await stamp(b.db, "chat_sessions", "s1", T0 + 3);
+  await sync(a.db, b.db);
+  assert.equal(await store.get("read"), undefined);
 });
 
 test("a delete travels with its cascaded children", async () => {

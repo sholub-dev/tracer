@@ -17,7 +17,7 @@ after(() => mock.timers.reset());
 
 const now = () => Math.floor(Date.now() / 1000);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const provider = (connected: boolean) => ({ connected });
+const provider = (connected: boolean) => ({ type: "newrelic", connected });
 
 async function env(connected = true) {
   const sqlite = new Database(":memory:");
@@ -146,4 +146,35 @@ test("a wake-up that fails before its fired timer is cleared is still re-armed",
   };
   await fireDueTimers(context, failFast);
   assert.equal((await timer(db))?.fireAt, now() + 120, "the re-arm must survive the cleanup of the fired timer");
+});
+
+test("a timer recovered before its checkpoint keeps the original deadline and a new intent can replace it", async () => {
+  const { db } = await env();
+  await chatWithTimer(db);
+  const schedule = (position: number) => setTimerTool(db, "s1").execute!({ minutes: 5, checks: 2 }, { messages: [], operationId: "turn/" + position } as never);
+  await schedule(0);
+  const first = await timer(db);
+  mock.timers.setTime(Date.now() + 90_000);
+  await schedule(0);
+  assert.deepEqual(await timer(db), first);
+  await schedule(1);
+  assert.equal((await timer(db))!.fireAt, first!.fireAt! + 90);
+});
+
+test("an unrelated connector cannot satisfy a scoped timer and missed checks do not fabricate reads", async () => {
+  const { db, context, start, started } = await env();
+  const { checkHistory } = await import("../db/schema.js");
+  await chatWithTimer(db);
+  await db.update(chatSessions).set({ runScope: "posthog" }).run();
+  await setTimerTool(db, "s1").execute!({ minutes: 5, checks: 2 }, {} as never);
+  mock.timers.setTime(Date.now() + 301_000);
+  await fireDueTimers(context, start);
+  assert.equal(started.length, 0);
+  mock.timers.setTime(Date.now() + 400_000);
+  await fireDueTimers(context, start);
+  assert.equal(started.length, 0);
+  const row = await db.select().from(checkHistory).get();
+  assert.equal(row?.missed, 2);
+  assert.equal(row?.started, null);
+  assert.equal(await timer(db), undefined);
 });

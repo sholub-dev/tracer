@@ -10,7 +10,7 @@ import { CONFIG } from "../config.js";
 import { fireDueTimers } from "../monitors/timers.js";
 import { setTimerTool } from "./timer-tool.js";
 
-const CONNECTED = { getAllProviders: () => [{ connected: true }] };
+const CONNECTED = { getAllProviders: () => [{ type: "newrelic", connected: true }] };
 const now = () => Math.floor(Date.now() / 1000);
 
 function memoryDb(): Db {
@@ -26,7 +26,9 @@ function memoryDb(): Db {
       frequency_seconds INTEGER NOT NULL, enabled INTEGER NOT NULL, last_checked_at INTEGER, last_status TEXT NOT NULL, last_error TEXT,
       sort_order INTEGER, card_width INTEGER, alert_enabled INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
     );
-    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
+    CREATE TABLE action_receipts (session_id TEXT, operation TEXT, receipt TEXT, PRIMARY KEY(session_id, operation));
+    CREATE TABLE check_history (session_id TEXT, scheduled INTEGER, started INTEGER, missed INTEGER, interval INTEGER, PRIMARY KEY(session_id, scheduled));
+    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, scheduled_at INTEGER, scope TEXT, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
     CREATE TABLE monitor_triggers (id TEXT PRIMARY KEY, monitor_id TEXT, triggered_at INTEGER, window_start INTEGER NOT NULL, session_id TEXT, reported TEXT, device_id TEXT);
     CREATE TABLE alert_issues (
       issue_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, trigger_id TEXT NOT NULL, session_id TEXT NOT NULL,

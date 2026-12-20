@@ -1,6 +1,4 @@
 import type { ProviderRegistry } from "./registry.js";
-import { NewRelicProvider } from "./newrelic/newrelic.provider.js";
-import { PosthogProvider } from "./posthog/posthog.provider.js";
 
 /** Registers the New Relic and PostHog factories; `registerPlatformProviders` runs between them to keep the Settings list order. */
 export function registerDefaultProviders(
@@ -9,7 +7,7 @@ export function registerDefaultProviders(
 ): void {
   providers.registerFactory(
     "newrelic",
-    (cfg) => new NewRelicProvider({
+    async (cfg) => new (await import("./newrelic/newrelic.provider.js")).NewRelicProvider({
       type: "newrelic",
       apiKey: cfg.apiKey,
       accountId: cfg.accountId,
@@ -27,7 +25,7 @@ export function registerDefaultProviders(
 
   providers.registerFactory(
     "posthog",
-    (cfg) => new PosthogProvider({
+    async (cfg) => new (await import("./posthog/posthog.provider.js")).PosthogProvider({
       type: "posthog",
       apiKey: cfg.apiKey,
       projectId: cfg.projectId,

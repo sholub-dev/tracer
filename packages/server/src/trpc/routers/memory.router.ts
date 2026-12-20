@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { eq, desc } from "drizzle-orm";
+import { count, eq, desc } from "drizzle-orm";
 import { publicProcedure, router } from "../trpc.js";
 import { toolMemories, memoryOperations, chatSessions } from "../../db/schema.js";
 import { countWords, createMemory, MAX_NOTE_WORDS, sanitizeNote } from "../../tools/memory-executor.js";
@@ -24,24 +24,30 @@ export const memoryRouter = router({
         .all();
     }),
 
-  list: publicProcedure.query(async ({ ctx }) => {
-    return await ctx.db
-      .select({
-        id: toolMemories.id,
-        toolName: toolMemories.toolName,
-        note: toolMemories.note,
-        reviewNote: toolMemories.reviewNote,
-        source: toolMemories.source,
-        sourceSessionId: toolMemories.sourceSessionId,
-        sourceSessionTitle: chatSessions.title,
-        lastUsedAt: toolMemories.lastUsedAt,
-        createdAt: toolMemories.createdAt,
-      })
-      .from(toolMemories)
-      .leftJoin(chatSessions, eq(chatSessions.id, toolMemories.sourceSessionId))
-      .orderBy(desc(toolMemories.createdAt))
-      .all();
-  }),
+  list: publicProcedure.input(z.object({ source: z.string().optional(), page: z.number().int().nonnegative(), size: z.number().int().min(1).max(100) }))
+    .query(async ({ ctx, input }) => {
+      const counts = await ctx.db.select({ source: toolMemories.toolName, n: count() }).from(toolMemories).groupBy(toolMemories.toolName).all();
+      const total = counts.reduce((n, c) => !input.source || c.source === input.source ? n + c.n : n, 0);
+      const page = Math.min(input.page, Math.max(0, Math.ceil(total / input.size) - 1));
+      const rows = await ctx.db
+        .select({
+          id: toolMemories.id,
+          toolName: toolMemories.toolName,
+          note: toolMemories.note,
+          reviewNote: toolMemories.reviewNote,
+          source: toolMemories.source,
+          sourceSessionId: toolMemories.sourceSessionId,
+          sourceSessionTitle: chatSessions.title,
+          lastUsedAt: toolMemories.lastUsedAt,
+          createdAt: toolMemories.createdAt,
+        })
+        .from(toolMemories)
+        .leftJoin(chatSessions, eq(chatSessions.id, toolMemories.sourceSessionId))
+        .where(input.source ? eq(toolMemories.toolName, input.source) : undefined)
+        .orderBy(desc(toolMemories.createdAt), desc(toolMemories.id))
+        .limit(input.size).offset(page * input.size).all();
+      return { counts, rows, page, total };
+    }),
 
   create: publicProcedure
     .input(z.object({

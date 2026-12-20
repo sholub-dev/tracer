@@ -5,7 +5,7 @@ import type { UIMessage } from "ai";
 import { createNodeDb } from "../../db/node-db.js";
 import { runSetup } from "../../db/setup.js";
 import { chatSessions, sessionTimers } from "../../db/schema.js";
-import { encodeMessages, decodeMessages } from "../../lib/messages-codec.js";
+import { encodeMessages, decodeMessages, turnEncoder } from "../../lib/messages-codec.js";
 import { CONFIG } from "../../config.js";
 import { sessionsRouter } from "./sessions.router.js";
 
@@ -85,4 +85,32 @@ test("cancelling or removing a chat request stops repeats without deleting one-s
   assert.equal((await api.timer({ id: "edit" }))?.fireAt, 400);
   await api.truncateMessages({ id: "edit", keepCount: 1 });
   assert.deepEqual((await db.select().from(sessionTimers)).map(t => t.sessionId), ["once"]);
+});
+
+test("latest-turn reads, private attachments, portable copies and truncation agree on indices", async () => {
+  const { db, api } = await caller();
+  const { chatFiles } = await import("../../db/schema.js");
+  const { separateFiles, portableMessages, importedMessages } = await import("../../lib/chat-files.js");
+  const url = "data:text/plain;base64," + "YWFh".repeat(20000);
+  const user = msg("last", "user");
+  user.parts.push({ type: "file", mediaType: "text/plain", url });
+  const { files, messages } = separateFiles("s", [msg("first", "user"), msg("prior", "assistant"), user]);
+  const encode = await turnEncoder(messages);
+  const saved = await encode([...messages, msg("answer", "assistant")]);
+  await db.insert(chatSessions).values({ id: "s", title: "Example", messages: saved }).run();
+  await db.insert(chatFiles).values(files).run();
+  const latest = await api.get({ id: "s", latest: true });
+  assert.equal(latest?.offset, 2);
+  assert.ok(!latest?.messagesJson.includes(url));
+  const older = await api.get({ id: "s", before: latest!.offset });
+  assert.deepEqual([...JSON.parse(older!.messagesJson), ...JSON.parse(latest!.messagesJson).slice(2)], decodeMessages(saved));
+  const id = files[0].id;
+  assert.equal(await api.attachment({ sessionId: "other", id }), null);
+  assert.equal(await api.attachment({ sessionId: "s", id }), url);
+  const portable = await portableMessages(db, "s", saved);
+  assert.ok(portable.startsWith("z1:"));
+  assert.equal(importedMessages("copy", portable).files[0].url, url);
+  await api.truncateMessages({ id: "s", keepCount: 2 });
+  assert.equal(await api.attachment({ sessionId: "s", id }), null);
+  assert.notEqual((await api.state({ id: "s" }))?.revision, latest?.revision);
 });

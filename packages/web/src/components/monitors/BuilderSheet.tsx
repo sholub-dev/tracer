@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { History, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -5,7 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 import { useDeleteSession } from "../../lib/hooks";
-import { trpc } from "../../lib/trpc";
+import { useTRPC } from "../../lib/trpc";
 import { formatTime } from "../../lib/format";
 import { IS_IOS } from "../../lib/platform";
 import { ConfirmDialog } from "../common/ConfirmDialog";
@@ -24,7 +25,8 @@ interface BuilderSheetProps {
 }
 
 export function BuilderSheet({ sessionId, editingName, initialInput, onOpenChat, onClose }: BuilderSheetProps) {
-  const chatsQuery = trpc.monitors.builderChats.useQuery();
+  const trpc = useTRPC();
+  const chatsQuery = useQuery(trpc.monitors.builderChats.queryOptions());
   const chats = chatsQuery.data ?? [];
   const current = chats.find((c) => c.id === sessionId);
   const chatRef = useRef<ChatCoreRef>(null);

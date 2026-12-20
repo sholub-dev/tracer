@@ -31,8 +31,8 @@ export class NewRelicProvider extends BaseProvider {
     await this.client.query("SELECT 1", { retry: false });
   }
 
-  async executeRawQuery(query: string): Promise<unknown> {
-    return (await this.executeNrql(query)).rows;
+  async executeRawQuery(query: string, signal?: AbortSignal): Promise<unknown> {
+    return (await this.executeNrql(query, signal)).rows;
   }
 
   alertConditions(name: string, signal?: AbortSignal) {
@@ -58,11 +58,11 @@ export class NewRelicProvider extends BaseProvider {
     return this.client.aiIssues(filter, startMs, endMs);
   }
 
-  aiIssuesPage(filter: AiIssuesFilter, startMs: number, endMs: number): Promise<{ issues: AiIssue[]; truncated: boolean }> {
-    return this.client.aiIssuesPage(filter, startMs, endMs);
+  aiIssuesPage(filter: AiIssuesFilter, startMs: number, endMs: number, signal?: AbortSignal, pages?: number, after?: string): Promise<{ issues: AiIssue[]; truncated: boolean; nextCursor?: string }> {
+    return this.client.aiIssuesPage(filter, startMs, endMs, signal, pages, after);
   }
 
   getChatTools(options: ChatToolOptions): ProviderToolKit {
-    return toolKit(createNewRelicDirectTools(this, options.memoryContext, options.db), options.mode, nrUnifiedFragment);
+    return toolKit(createNewRelicDirectTools(this, options.memoryContext, options.db, options.timeZone), options.mode, nrUnifiedFragment);
   }
 }

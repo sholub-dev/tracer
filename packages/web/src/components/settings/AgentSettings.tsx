@@ -1,3 +1,4 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -6,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { Group, Row, Section } from "./parts";
 
 const TIMEZONES = [
@@ -41,7 +42,7 @@ function tzLabel(tz: string): string {
 }
 
 const LIMITS = [
-  { key: "directModeMaxSteps", label: "Steps per answer", description: "Most tool calls the agent makes for one answer", min: 1, max: 500 },
+  { key: "directModeMaxSteps", label: "Steps per answer", description: "Optional model step budget. Use 0 to let the agent decide when to finish.", min: 0, max: Number.MAX_SAFE_INTEGER },
   { key: "thinkingBudgetGoogle", label: "Thinking budget, Google", description: "Tokens the model may spend reasoning before it answers", min: 0, max: 100000 },
   { key: "thinkingBudgetAnthropic", label: "Thinking budget, Anthropic", description: "Tokens the model may spend reasoning before it answers", min: 0, max: 100000 },
 ] as const;
@@ -53,6 +54,7 @@ type Values = { timezone: string } & Record<LimitKey, number | "">;
 const ANTHROPIC_MIN_BUDGET = 1024;
 
 const limitError = (l: (typeof LIMITS)[number], v: number | "") => {
+  if (l.key === "directModeMaxSteps") return v !== "" && Number.isSafeInteger(v) && v >= 0 ? null : "Enter 0 or a positive whole number";
   if (v === "" || !Number.isInteger(v) || v < l.min || v > l.max) return `Enter a whole number from ${l.min} to ${l.max}`;
   // The server rejects a smaller Anthropic budget; 0 turns thinking off.
   if (l.key === "thinkingBudgetAnthropic" && v > 0 && v < ANTHROPIC_MIN_BUDGET) return `Enter 0 or at least ${ANTHROPIC_MIN_BUDGET}`;
@@ -60,15 +62,16 @@ const limitError = (l: (typeof LIMITS)[number], v: number | "") => {
 };
 
 export function AgentSettings() {
-  const utils = trpc.useUtils();
-  const { data: config } = trpc.settings.getAgentConfig.useQuery();
-  const save = trpc.settings.saveAgentConfig.useMutation({
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const { data: config } = useQuery(trpc.settings.getAgentConfig.queryOptions());
+  const save = useMutation(trpc.settings.saveAgentConfig.mutationOptions({
     onSuccess: () => {
-      utils.settings.getAgentConfig.invalidate();
+      utils.cache.invalidateQueries(utils.trpc.settings.getAgentConfig.queryFilter());
       toast.success("Agent settings saved");
     },
     onError: (e) => toast.error(e.message),
-  });
+  }));
   // Edits sit over the saved config, so a refetch never wipes what the user typed meanwhile.
   const [edits, setEdits] = useState<Partial<Values>>({});
   const values: Values | null = config ? { ...config, ...edits } : null;

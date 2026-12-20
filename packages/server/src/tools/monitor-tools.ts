@@ -60,8 +60,9 @@ export async function collectMonitorTools(
   db: Db,
   activeStreams: ReadonlyMap<string, unknown>,
   sessionId?: string,
+  turn?: { firstQuestion: string; timeZone: string },
 ) {
-  const { tools, promptFragments, connectedProviders } = await collectBaseTools(registry, db, sessionId, "unified");
+  const { tools, promptFragments, connectedProviders, toolProviders } = await collectBaseTools(registry, db, sessionId, "unified", undefined, turn);
   // A builder offers only the providers that are connected and can host a monitor.
   const monitorProviders = MONITOR_PROVIDERS.filter((p) => connectedProviders.some((c) => c.type === p));
   const queryRules = monitorProviders.map((p) => QUERY_RULES[p]).join("\n\n");
@@ -151,5 +152,5 @@ Seconds, at least ${CONFIG.monitorMinFrequencySeconds}. Default to 300 (5 min). 
     ...promptFragments,
   ].join("\n\n");
 
-  return { tools, systemPrompt };
+  return { tools, systemPrompt, toolProviders };
 }

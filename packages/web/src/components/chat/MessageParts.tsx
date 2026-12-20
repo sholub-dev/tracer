@@ -1,4 +1,7 @@
+import { useQuery } from "@tanstack/react-query";
 import React from "react";
+import { AttachmentSession, fileId } from "../../lib/attachments";
+import { useTRPC } from "../../lib/trpc";
 import type { UIMessage } from "ai";
 import { Download, FileText } from "lucide-react";
 import { findAnalysisMarker } from "@tracer-sh/shared";
@@ -8,6 +11,7 @@ import { cn, isInlineFileUrl } from "@/lib/utils";
 import { Markdown } from "../../lib/markdown";
 import type { AskState } from "../../lib/ask-card";
 import { AskCard } from "./AskCard";
+import { SummaryRegistry } from "./SummaryTabs";
 import { FindingCard } from "./FindingCard";
 import { ReasoningBlock } from "./ReasoningBlock";
 import { ActivityGroup } from "./ActivityGroup";
@@ -17,18 +21,25 @@ import { chartSources, latestCard, matchSources } from "../../lib/finding-card";
 import { ANSWER_PROSE, ANSWER_PROSE_COMPACT } from "./prose";
 
 type Part = UIMessage["parts"][number];
-type FilePartLike = { type: "file"; mediaType?: string; url: string; filename?: string };
+type FilePartLike = { type: "file"; mediaType?: string; url: string; filename?: string; thumbnail?: string };
 
 export function FileAttachment({ part, className }: { part: FilePartLike; className?: string }) {
+  const trpc = useTRPC();
   const [open, setOpen] = React.useState(false);
   const isImage = part.mediaType?.startsWith("image/");
   const label = part.filename ?? part.mediaType ?? "attachment";
-  if (!isInlineFileUrl(part.url)) return <span className={cn("text-sm text-muted-foreground", className)}>{label}</span>;
+  const sessionId = React.useContext(AttachmentSession);
+  const id = fileId(part.url);
+  const original = useQuery(trpc.sessions.attachment.queryOptions({ sessionId, id }, { enabled: !!sessionId && !!id && open, gcTime: 0 }));
+  const inline = isInlineFileUrl(part.url) ? part.url : undefined;
+  const preview = inline ?? (part.thumbnail?.startsWith("data:image/jpeg;base64,") ? part.thumbnail : undefined);
+  const url = inline ?? (original.data?.startsWith("data:") ? original.data : undefined);
+  if (!inline && !(id && sessionId)) return <span className={cn("text-sm text-muted-foreground", className)}>{label}</span>;
   return (
     <>
-      {isImage ? (
+      {isImage && preview ? (
         <button type="button" onClick={() => setOpen(true)} className={cn("block cursor-zoom-in rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50", className)} aria-label={`Open ${label}`}>
-          <img src={part.url} alt={label} className="max-h-64 max-w-full rounded-md border" />
+          <img src={preview} alt={label} className="max-h-64 max-w-full rounded-md border" />
         </button>
       ) : (
         <Button variant="outline" size="sm" className={cn("max-w-full", className)} onClick={() => setOpen(true)}>
@@ -41,18 +52,18 @@ export function FileAttachment({ part, className }: { part: FilePartLike; classN
           <DialogHeader className="flex-row items-center gap-3 pr-8">
             <DialogTitle className="min-w-0 flex-1 truncate">{label}</DialogTitle>
             <DialogDescription className="sr-only">Attachment preview</DialogDescription>
-            <Button variant="outline" size="sm" asChild>
-              <a href={part.url} download={part.filename ?? "attachment"}>
+            {url && <Button variant="outline" size="sm" asChild>
+              <a href={url} download={part.filename ?? "attachment"}>
                 <Download />
                 Download
               </a>
-            </Button>
+            </Button>}
           </DialogHeader>
           <div className="flex min-h-0 flex-1 items-center justify-center">
-            {isImage ? (
-              <img src={part.url} alt={label} className="max-h-full max-w-full object-contain" />
+            {!url ? <p role="status">{original.isLoading ? "Loading attachment…" : "Couldn't load the attachment"}</p> : isImage ? (
+              <img src={url} alt={label} className="max-h-full max-w-full object-contain" />
             ) : (
-              <iframe src={part.url} sandbox={part.url.startsWith("data:application/pdf") ? undefined : ""} title={label} className="size-full rounded-md border bg-card" />
+              <iframe src={url} sandbox={/^data:application\/pdf[;,]/i.test(url) ? undefined : ""} title={label} className="size-full rounded-md border bg-card" />
             )}
           </div>
         </DialogContent>
@@ -112,6 +123,7 @@ function flow(entries: Entry[]): React.ReactNode[] {
 /** One reply, rendered in the order its parts arrive: text, steps and the card each stay where they appeared. */
 export const MessageParts = React.memo(
   function MessageParts({ parts, isAnimating, compact = false, ask = CLOSED, onAsk }: Props) {
+    const register = React.useContext(SummaryRegistry);
     if (parts.length === 0 && !isAnimating) {
       return <p className="text-sm text-muted-foreground">Interrupted before a reply.</p>;
     }
@@ -123,7 +135,10 @@ export const MessageParts = React.memo(
     const stepParts = parts.filter((p) => isProviderTool(p.type)) as ToolPart[];
     // Sources show once the card has finished streaming, so the list does not grow while the card does.
     const streamingCard = parts.some((p) => p.type === "tool-report_finding" && (p as ToolPart).state === "input-streaming");
-    const lookup = (title: string) => matchSources([title], stepParts, live?.citedCalls)[0] as ToolPart | undefined;
+    const titles = live ? [...live.explanation.map(e => e.source), live.trend ?? ""].map(t => t.trim()) : [];
+    const matches = matchSources(titles, stepParts, live?.citedCalls);
+    const sources = new Map(titles.map((t, i) => [t.toLowerCase(), matches[i]]));
+    const lookup = (title: string) => sources.get(title.toLowerCase());
     const rowsOfSource = (title: string) => {
       const part = lookup(title);
       if (!part) return;
@@ -189,6 +204,7 @@ export const MessageParts = React.memo(
         {flow(before)}
         {inside.length > 0 && (
           <section
+            ref={register}
             key="analysis"
             aria-label="Analysis"
             data-summary={live ? true : undefined}

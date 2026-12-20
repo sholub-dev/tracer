@@ -16,6 +16,9 @@ export interface PosthogProviderConfig {
 export interface HogQLQueryResponse {
   results: unknown[][];
   columns: string[];
+  hasMore?: boolean;
+  has_more?: boolean;
+  truncated?: boolean;
   /** Some error conditions are returned in the body rather than via a non-2xx status. */
   error?: string;
 }

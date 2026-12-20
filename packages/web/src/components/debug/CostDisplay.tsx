@@ -42,7 +42,11 @@ export function costLabel(breakdown: CostBreakdown): string {
   return breakdown.totalCost > 0 ? `${tokens} · ${formatCost(breakdown.totalCost)}` : tokens;
 }
 
-export function CostDisplay({ breakdown }: { breakdown: CostBreakdown }) {
+const phases: Record<string, string> = {
+  setup: "Connecting", queue: "Tool queue", provider: "Data reads", model: "Investigation model", firstOutput: "Time to first output",
+  review: "Review", utility: "Background models", retry: "Retry waits", save: "Saving", repair: "Answer completion", attempt: "Investigation attempts",
+};
+export function CostDisplay({ breakdown, timings }: { breakdown: CostBreakdown; timings?: Record<string, { count: number; ms: number }> }) {
   return (
     <Popover>
       <PopoverTrigger asChild>
@@ -75,6 +79,18 @@ export function CostDisplay({ breakdown }: { breakdown: CostBreakdown }) {
           {breakdown.totalCached > 0 && <> · {breakdown.totalCached.toLocaleString()} cached</>}
           {breakdown.totalCostWithoutCache > breakdown.totalCost && <> · saved {formatCost(breakdown.totalCostWithoutCache - breakdown.totalCost)}</>}
         </p>
+        {timings && <details className="mt-3 border-t pt-2 text-xs text-muted-foreground">
+          <summary className="cursor-pointer">Local timings</summary>
+          <p className="my-2">Time per operation since launch. Phases can overlap.</p>
+          <dl className="grid grid-cols-[1fr_auto] gap-y-1 tabular-nums">
+            {Object.entries(timings).map(([phase, t]) => (
+              <div key={phase} className="contents">
+                <dt>{phases[phase]} × {t.count}</dt>
+                <dd className="text-right">{Math.round(t.ms / t.count).toLocaleString()} ms</dd>
+              </div>
+            ))}
+          </dl>
+        </details>}
       </PopoverContent>
     </Popover>
   );

@@ -34,7 +34,9 @@ test("update cleans the note; list names the source session only when it exists"
   await db.insert(chatSessions).values({ id: "s1", title: "Checkout", messages: "[]", status: "done" }).run();
   const [first] = await db.select().from(toolMemories).all();
   await api.update({ id: first.id, note: "> new\n note" });
-  const list = await api.list();
+  const { rows: list } = await api.list({ page: 0, size: 10 });
+  const page = await api.list({ page: 5, size: 1, source: "newrelic" });
+  assert.deepEqual([page.page, page.total, page.rows.length], [1, 2, 1]);
   assert.equal(list.find((m) => m.id === first.id)!.note, "new note");
   assert.equal(list.find((m) => m.note === "new note")!.sourceSessionTitle, "Checkout");
   assert.equal(list.find((m) => m.note === "b")!.sourceSessionTitle, null);

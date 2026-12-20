@@ -1,6 +1,7 @@
+import type { Db } from "../../db/driver.js";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
-import { eq, asc, desc, and, gt, like, sql } from "drizzle-orm";
+import { eq, asc, desc, and, gt, like, sql, inArray } from "drizzle-orm";
 import { SESSION_KIND, SESSION_PREFIX, unixNow } from "@tracer-sh/shared";
 import { publicProcedure, router } from "../trpc.js";
 import { runInTransaction } from "../../db/driver.js";
@@ -14,6 +15,9 @@ import { pendingFiringChanges } from "../../lib/firing-events.js";
 const unreadSession = and(eq(chatSessions.kind, SESSION_KIND.MONITOR), eq(chatSessions.status, "done"));
 
 export const monitorsRouter = router({
+  count: publicProcedure.query(({ ctx }) => ctx.db.$count(monitors)),
+  pending: publicProcedure.query(({ ctx }) => pendingFirings(ctx.db)),
+
   list: publicProcedure.query(async ({ ctx }) => {
     // User's saved order first; monitors created since then go at the end, oldest first.
     const rows = await ctx.db.select().from(monitors)
@@ -83,30 +87,7 @@ export const monitorsRouter = router({
   triggers: publicProcedure
     .input(z.object({ monitorId: z.string(), sinceSeconds: z.number().positive() }))
     .query(async ({ ctx, input }) => {
-      return (await ctx.db
-        .select({
-          id: monitorTriggers.id,
-          monitorId: monitorTriggers.monitorId,
-          triggeredAt: monitorTriggers.triggeredAt,
-          value: monitorTriggers.value,
-          windowStart: monitorTriggers.windowStart,
-          windowEnd: monitorTriggers.windowEnd,
-          status: monitorTriggers.status,
-          groups: monitorTriggers.groups,
-          sessionId: monitorTriggers.sessionId,
-          sessionTitle: chatSessions.title,
-          // Aliased: two result columns named "status" collide in drivers that return rows as objects.
-          sessionStatus: sql<string | null>`${chatSessions.status}`.as("session_status"),
-        })
-        .from(monitorTriggers)
-        .leftJoin(chatSessions, eq(monitorTriggers.sessionId, chatSessions.id))
-        .where(and(
-          eq(monitorTriggers.monitorId, input.monitorId),
-          gt(monitorTriggers.triggeredAt, unixNow() - input.sinceSeconds),
-        ))
-        .orderBy(desc(monitorTriggers.triggeredAt))
-        .all())
-        .map((t) => ({ ...t, groups: parseTriggerGroups(t.groups) }));
+      return history(ctx.db, input.monitorId, input.sinceSeconds);
     }),
 
   /** The firings waiting for a Yes or No, now and after each change. */
@@ -128,3 +109,48 @@ export const monitorsRouter = router({
       .all();
   }),
 });
+
+async function readHistory(db: Db, ids: string[], sinceSeconds: number) {
+      return (await db
+        .select({
+          id: monitorTriggers.id,
+          monitorId: monitorTriggers.monitorId,
+          triggeredAt: monitorTriggers.triggeredAt,
+          value: monitorTriggers.value,
+          windowStart: monitorTriggers.windowStart,
+          windowEnd: monitorTriggers.windowEnd,
+          status: monitorTriggers.status,
+          groups: monitorTriggers.groups,
+          sessionId: monitorTriggers.sessionId,
+          sessionTitle: chatSessions.title,
+          // Aliased: two result columns named "status" collide in drivers that return rows as objects.
+          sessionStatus: sql<string | null>`${chatSessions.status}`.as("session_status"),
+        })
+        .from(monitorTriggers)
+        .leftJoin(chatSessions, eq(monitorTriggers.sessionId, chatSessions.id))
+        .where(and(
+          inArray(monitorTriggers.monitorId, ids),
+          gt(monitorTriggers.triggeredAt, unixNow() - sinceSeconds),
+        ))
+        .orderBy(desc(monitorTriggers.triggeredAt))
+        .all())
+        .map((t) => ({ ...t, groups: parseTriggerGroups(t.groups) }));
+}
+
+// Sibling widgets in the same tRPC batch use one SQL read per window.
+const batches = new WeakMap<Db, Map<number, { ids: string[]; result: ReturnType<typeof readHistory> }>>();
+async function history(db: Db, id: string, seconds: number) {
+  let windows = batches.get(db);
+  if (!windows) batches.set(db, windows = new Map());
+  let batch = windows.get(seconds);
+  if (!batch) {
+    const ids: string[] = [];
+    const result = Promise.resolve().then(() => {
+      windows.delete(seconds);
+      return readHistory(db, ids, seconds);
+    });
+    windows.set(seconds, batch = { ids, result });
+  }
+  batch.ids.push(id);
+  return (await batch.result).filter(row => row.monitorId === id);
+}

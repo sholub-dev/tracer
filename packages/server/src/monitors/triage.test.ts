@@ -37,7 +37,9 @@ function memoryDb(globalOn = true): Db {
       summary TEXT, summary_up_to INTEGER, summary_created_at INTEGER, run_scope TEXT, resumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, active_at INTEGER
     );
     INSERT INTO chat_sessions VALUES ('s1', 'Firing', '[]', 'idle', 'monitor', NULL, NULL, NULL, NULL, 0, 0, 0, NULL);
-    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
+    CREATE TABLE action_receipts (session_id TEXT, operation TEXT, receipt TEXT, PRIMARY KEY(session_id, operation));
+    CREATE TABLE check_history (session_id TEXT, scheduled INTEGER, started INTEGER, missed INTEGER, interval INTEGER, PRIMARY KEY(session_id, scheduled));
+    CREATE TABLE session_timers (session_id TEXT PRIMARY KEY, scheduled_at INTEGER, scope TEXT, fire_at INTEGER, note TEXT NOT NULL, set_at INTEGER NOT NULL, repeat_seconds INTEGER, last_at INTEGER);
     CREATE TABLE monitor_triggers (
       id TEXT PRIMARY KEY, monitor_id TEXT, triggered_at INTEGER, window_start INTEGER NOT NULL, session_id TEXT, reported TEXT, device_id TEXT, outcome TEXT
     );

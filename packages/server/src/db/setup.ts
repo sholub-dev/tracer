@@ -27,7 +27,27 @@ const UNSYNCED_COLUMNS: Record<string, string[]> = {
 // ROUND, not CAST: the float math lands just under the millisecond, behind the JS clock that sync marks use.
 const NOW_MS = "CAST(ROUND((julianday('now') - 2440587.5) * 86400000) AS INTEGER)";
 
+// Capacitor owns user_version. A local marker advances in the same transaction as the DDL.
+// Recheck legacy imports and incomplete trigger sets even if a marker was copied.
+export const localTable = "tracer_local_v2";
 export async function runSetup(sqlite: SetupDriver): Promise<void> {
+  const [schema] = await sqlite.all(`SELECT
+    EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='${localTable}') AND
+    (SELECT count(*) FROM sqlite_master WHERE name IN ('chat_sessions','chat_files','chat_observations','action_receipts','check_history','chat_revisions','chat_revision_insert','chat_revision_update')) = 8 AS current,
+    EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('dashboards','dashboard_widgets')) AS legacy,
+    (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'sync_*') AS triggers`) as { current: number; legacy: number; triggers: number }[];
+  if (schema?.current && !schema.legacy && schema.triggers === Object.keys(SYNC_KEYS).length * 3) return;
+  await sqlite.exec("BEGIN IMMEDIATE;");
+  try {
+    await migrate(sqlite);
+    await sqlite.exec(`CREATE TABLE IF NOT EXISTS ${localTable} (key TEXT PRIMARY KEY, value TEXT); COMMIT;`);
+  } catch (error) {
+    try { await sqlite.exec("ROLLBACK;"); } catch { /* retain the migration error */ }
+    throw error;
+  }
+}
+
+async function migrate(sqlite: SetupDriver) {
   await sqlite.exec(`
     CREATE TABLE IF NOT EXISTS provider_configs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,6 +85,25 @@ export async function runSetup(sqlite: SetupDriver): Promise<void> {
       active_at INTEGER
     );
 
+    CREATE TABLE IF NOT EXISTS chat_observations (
+      session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+      call_id TEXT NOT NULL,
+      tool TEXT NOT NULL,
+      title TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      PRIMARY KEY(session_id, call_id)
+    );
+    CREATE TABLE IF NOT EXISTS chat_files (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+      message_index INTEGER NOT NULL,
+      url TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_files_session ON chat_files(session_id);
+    CREATE TABLE IF NOT EXISTS chat_revisions (
+      session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+      revision TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS monitors (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -115,6 +154,20 @@ export async function runSetup(sqlite: SetupDriver): Promise<void> {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS action_receipts (
+      session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+      operation TEXT NOT NULL,
+      receipt TEXT NOT NULL,
+      PRIMARY KEY(session_id, operation)
+    );
+    CREATE TABLE IF NOT EXISTS check_history (
+      session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+      scheduled INTEGER NOT NULL,
+      started INTEGER,
+      missed INTEGER NOT NULL,
+      interval INTEGER,
+      PRIMARY KEY(session_id, scheduled)
+    );
     CREATE TABLE IF NOT EXISTS session_timers (
       session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
       fire_at INTEGER,
@@ -162,7 +215,12 @@ export async function runSetup(sqlite: SetupDriver): Promise<void> {
 
   // Back-compat: columns added after initial release. Checked first, because the iOS
   // SQLite plugin logs every failed statement as an error.
-  const claimFirings = !(await columns(sqlite, "monitor_triggers")).has("device_id");
+  const metadata = new Map<string, Set<string>>();
+  async function columns(table: string) {
+    if (!metadata.has(table)) metadata.set(table, new Set((await sqlite.all(`PRAGMA table_info(${table})`) as { name: string }[]).map((c) => c.name)));
+    return metadata.get(table)!;
+  }
+  const claimFirings = !(await columns("monitor_triggers")).has("device_id");
   for (const [table, column, type] of [
     ["tool_memories", "review_note", "TEXT"],
     ["tool_memories", "source_session_id", "TEXT"],
@@ -171,6 +229,8 @@ export async function runSetup(sqlite: SetupDriver): Promise<void> {
     ["chat_sessions", "kind", "TEXT"],
     ["session_timers", "repeat_seconds", "INTEGER"],
     ["session_timers", "last_at", "INTEGER"],
+    ["session_timers", "scheduled_at", "INTEGER"],
+    ["session_timers", "scope", "TEXT"],
     ["chat_sessions", "summary", "TEXT"],
     ["chat_sessions", "summary_up_to", "INTEGER"],
     ["chat_sessions", "summary_created_at", "INTEGER"],
@@ -186,16 +246,25 @@ export async function runSetup(sqlite: SetupDriver): Promise<void> {
     ["monitor_triggers", "device_id", "TEXT"],
     ["monitor_triggers", "outcome", "TEXT"],
   ]) {
-    if ((await columns(sqlite, table)).has(column)) continue;
+    const cols = await columns(table);
+    if (cols.has(column)) continue;
+    cols.add(column);
     await sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
   }
   // Firings from before this column were all reported already.
-  if (!(await columns(sqlite, "monitor_triggers")).has("reported")) {
+  if (!(await columns("monitor_triggers")).has("reported")) {
+    (await columns("monitor_triggers")).add("reported");
     await sqlite.exec(`ALTER TABLE monitor_triggers ADD COLUMN reported TEXT`);
     await sqlite.exec(`UPDATE monitor_triggers SET reported = 'done'`);
   }
 
   await sqlite.exec(`
+    CREATE TRIGGER IF NOT EXISTS chat_revision_insert AFTER INSERT ON chat_sessions
+      BEGIN INSERT OR REPLACE INTO chat_revisions VALUES (NEW.id, lower(hex(randomblob(16)))); END;
+    CREATE TRIGGER IF NOT EXISTS chat_revision_update AFTER UPDATE OF messages, title, summary ON chat_sessions
+      BEGIN INSERT INTO chat_revisions VALUES (NEW.id, lower(hex(randomblob(16))))
+        ON CONFLICT(session_id) DO UPDATE SET revision = excluded.revision; END;
+
     CREATE INDEX IF NOT EXISTS idx_sessions_status_kind ON chat_sessions(status, kind, id);
     CREATE INDEX IF NOT EXISTS idx_sessions_list ON chat_sessions(updated_at, kind, status, id, title);
     CREATE INDEX IF NOT EXISTS idx_sessions_active ON chat_sessions(coalesce(active_at, updated_at), kind, status, id, title);
@@ -203,17 +272,10 @@ export async function runSetup(sqlite: SetupDriver): Promise<void> {
     DROP INDEX IF EXISTS idx_agent_runs_type;
   `);
 
-  await setupSync(sqlite, claimFirings);
-}
-
-/** Not cached: setup adds columns between reads. */
-async function columns(sqlite: SetupDriver, table: string): Promise<Set<string>> {
-  return new Set((await sqlite.all(`PRAGMA table_info(${table})`) as { name: string }[]).map((c) => c.name));
-}
-
-async function setupSync(sqlite: SetupDriver, claimFirings: boolean): Promise<void> {
   for (const table of ["tool_memories", "memory_operations"]) {
-    if (!(await columns(sqlite, table)).has("uid")) await sqlite.exec(`ALTER TABLE ${table} ADD COLUMN uid TEXT`);
+    const cols = await columns(table);
+    if (!cols.has("uid")) await sqlite.exec(`ALTER TABLE ${table} ADD COLUMN uid TEXT`);
+    cols.add("uid");
   }
   await sqlite.exec(`
     CREATE TABLE IF NOT EXISTS sync_rows (
@@ -240,7 +302,7 @@ async function setupSync(sqlite: SetupDriver, claimFirings: boolean): Promise<vo
   if (claimFirings) await sqlite.exec(`UPDATE monitor_triggers SET device_id = (SELECT value FROM app_settings WHERE key = 'device_id') WHERE device_id IS NULL`);
 
   // local_at is this device's own clock for the change; changed_at can carry another device's time after a merge.
-  if (!(await columns(sqlite, "sync_rows")).has("local_at")) {
+  if (!(await columns("sync_rows")).has("local_at")) {
     await sqlite.exec(`ALTER TABLE sync_rows ADD COLUMN local_at INTEGER NOT NULL DEFAULT 0`);
     await sqlite.exec(`UPDATE sync_rows SET local_at = changed_at`);
   }
@@ -248,8 +310,8 @@ async function setupSync(sqlite: SetupDriver, claimFirings: boolean): Promise<vo
 
   const local = LOCAL_SETTING_KEYS.map((k) => `'${k}'`).join(", ");
   const tableColumns = new Map<string, Set<string>>();
-  for (const table of Object.keys(SYNC_KEYS)) tableColumns.set(table, await columns(sqlite, table));
-  // Dropped and rebuilt each start, so a changed definition replaces the old one.
+  for (const table of Object.keys(SYNC_KEYS)) tableColumns.set(table, await columns(table));
+  // Rebuild when the schema version changes.
   const statements: string[] = [];
   for (const [table, { key, time }] of Object.entries(SYNC_KEYS)) {
     const isSettings = table === "app_settings";

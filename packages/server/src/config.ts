@@ -8,7 +8,7 @@
  * settings (the model, API keys) a saved DB value wins over the env var.
  */
 
-import type { KnownModelId } from "@tracer-sh/shared";
+import { MAX_REQUEST_BYTES, type KnownModelId } from "@tracer-sh/shared";
 
 export interface ModelConfig {
   provider: string;
@@ -31,7 +31,7 @@ export const CONFIG = {
   token: ENV.TRACER_TOKEN || null as string | null,
 
   /** Cap on one /api request body; fits several inline image attachments. */
-  maxRequestBodyBytes: 64 * 1024 * 1024,
+  maxRequestBodyBytes: MAX_REQUEST_BYTES,
 
   /** CORS origin. null = derive from port at runtime as http://localhost:{port}. */
   corsOrigin: ENV.TRACER_CORS_ORIGIN ?? null as string | null,
@@ -70,17 +70,10 @@ export const CONFIG = {
 
   /** A tool result this long or longer shrinks to a stub once it is older than contextKeepSteps steps of the question. */
   contextMaskMinChars: 1500,
+  contextResultBytes: 128_000,
   contextKeepSteps: 10,
   /** The mask moves only this often, so the model input stays identical between moves and the provider cache holds. */
   contextMaskEverySteps: 10,
-
-  /**
-   * Code-level cap on the reasoning ("thinking") text a model may stream within a
-   * single step. Enforced in the stream loops (not just via the provider
-   * thinkingBudget, which models sometimes ignore and loop indefinitely) — when a
-   * step exceeds this, the stream is aborted programmatically. Reset each step.
-   */
-  maxReasoningCharsPerStep: 40_000,
 
   /**
    * Longest silence from the model stream, before its first output and between outputs. A dead connection
@@ -169,7 +162,7 @@ export const CONFIG = {
 
 export const DEFAULTS = {
   timezone: "America/Los_Angeles",
-  directModeMaxSteps: 100,
+  directModeMaxSteps: 0, // No forced stop unless the person chooses a budget.
   thinkingBudgetGoogle: 1024,
   thinkingBudgetAnthropic: 10_000,
 } as const;

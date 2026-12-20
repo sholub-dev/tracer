@@ -1,3 +1,4 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -5,7 +6,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { IS_IOS } from "../../lib/platform";
 import { isSyncOver, megabytes, STEPS } from "../../lib/sync-steps";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { Group, Row, Section } from "./parts";
 import { SyncProgress } from "./SyncProgress";
 
@@ -20,7 +21,8 @@ function relativeTime(at: number): string {
 }
 
 function LastSyncRow() {
-  const { data } = trpc.transfer.lastSync.useQuery();
+  const trpc = useTRPC();
+  const { data } = useQuery(trpc.transfer.lastSync.queryOptions());
   if (!data) return null;
   return <Row label="Last synced" description={`Last synced with ${data.name || "another device"}, ${relativeTime(data.at)}.`} />;
 }
@@ -55,23 +57,24 @@ function IosPhoneSettings() {
 }
 
 function DesktopPhoneSettings() {
-  const utils = trpc.useUtils();
-  const send = trpc.transfer.send.useMutation({
+  const trpc = useTRPC();
+  const utils = useRpc();
+  const send = useMutation(trpc.transfer.send.mutationOptions({
     // The last poll may still show the previous code.
-    onSuccess: ({ session }) => utils.transfer.sendStatus.setData(undefined, session),
+    onSuccess: ({ session }) => utils.cache.setQueryData(utils.trpc.transfer.sendStatus.queryKey(undefined), session),
     onError: (e) => toast.error(e.message),
-  });
-  const cancel = trpc.transfer.cancelSend.useMutation({
+  }));
+  const cancel = useMutation(trpc.transfer.cancelSend.mutationOptions({
     onSuccess: () => send.reset(),
     onError: (e) => toast.error(e.message),
-  });
-  const approve = trpc.transfer.approve.useMutation({ onError: (e) => toast.error(e.message) });
-  const deny = trpc.transfer.deny.useMutation({ onError: (e) => toast.error(e.message) });
+  }));
+  const approve = useMutation(trpc.transfer.approve.mutationOptions({ onError: (e) => toast.error(e.message) }));
+  const deny = useMutation(trpc.transfer.deny.mutationOptions({ onError: (e) => toast.error(e.message) }));
   const code = send.data;
-  const { data: status } = trpc.transfer.sendStatus.useQuery(undefined, {
+  const { data: status } = useQuery(trpc.transfer.sendStatus.queryOptions(undefined, {
     enabled: !!code,
     refetchInterval: (q) => (q.state.data && isSyncOver(q.state.data.phase) ? false : 1000),
-  });
+  }));
 
   const session = status ?? code?.session;
   const phase = session?.phase;
@@ -87,7 +90,7 @@ function DesktopPhoneSettings() {
 
   useEffect(() => {
     // The phone changed this computer's data and the last sync time: lists must reload.
-    if (over) void utils.invalidate();
+    if (over) void utils.cache.invalidateQueries();
   }, [over, utils]);
   const showNew = () => send.mutate();
 

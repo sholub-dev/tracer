@@ -13,7 +13,7 @@ test("a result over the text budget says how many rows are shown", () => {
   const rows = Array.from({ length: 100 }, () => ({ s: "x".repeat(900) }));
   const out = formatHogqlCsv(rows, "SELECT s FROM events LIMIT 500");
   assert.match(out, /Showing 3\d of 100 rows/);
-  assert.match(out, /lower the LIMIT/);
+  assert.match(out, /Use read_result for saved rows/);
   assert.ok(out.length < 31_000);
 });
 
@@ -39,9 +39,9 @@ test("a LIMIT inside a subquery is not the row limit", () => {
   assert.match(formatHogqlCsv(rows, "SELECT id FROM (SELECT id FROM events LIMIT 5)"), /row limit of 100/);
 });
 
-test("small non-integers keep three significant digits", () => {
+test("non-integers keep their original precision", () => {
   assert.equal(formatHogqlCsv([{ a: 0.004 }]), "a\n0.004");
-  assert.equal(formatHogqlCsv([{ a: 2.567 }]), "a\n2.57");
+  assert.equal(formatHogqlCsv([{ a: 2.567 }]), "a\n2.567");
 });
 
 test("a result that fills its row limit says it is not a total", () => {

@@ -1,3 +1,4 @@
+import { preloadMarkdown } from "../../lib/markdown";
 import type { ReactNode, RefObject } from "react";
 import type { UIMessage } from "ai";
 import { Copy, ImageIcon, Share } from "lucide-react";
@@ -6,6 +7,8 @@ import { askUserText, CLIENT_TOOL_NAMES, findingFromMessages, findingMarkdown, s
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { IS_IOS } from "../../lib/platform";
+import { flushSync } from "react-dom";
+import { revealAll } from "../../lib/visibility";
 import { serialQueue } from "../../lib/serial";
 
 /** Strip markdown syntax to produce clean plain text for pasting into Slack etc. */
@@ -94,16 +97,12 @@ const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() 
  * Lays the live element out at IMAGE_WIDTH, off screen, in the desktop box style, so charts re-measure to that width.
  * A placeholder holds its place in the page; the returned function puts everything back.
  */
-async function layoutAtImageWidth(el: HTMLElement): Promise<() => void> {
+function layoutAtImageWidth(el: HTMLElement): () => void {
   const placeholder = document.createElement("div");
   placeholder.style.height = `${el.getBoundingClientRect().height}px`;
   el.before(placeholder);
   const saved = el.style.cssText;
   el.style.cssText += `;position:fixed;left:-${IMAGE_WIDTH * 2}px;top:0;width:${IMAGE_WIDTH}px;margin:0;padding:16px 20px;border-width:1px;border-radius:var(--radius)`;
-  // Chart containers measure with a ResizeObserver and re-render in a later frame.
-  await nextFrame();
-  await nextFrame();
-  await new Promise((resolve) => setTimeout(resolve, 150));
   return () => {
     el.style.cssText = saved;
     placeholder.remove();
@@ -114,12 +113,54 @@ async function layoutAtImageWidth(el: HTMLElement): Promise<() => void> {
 const oneCapture = serialQueue();
 
 /** PNG of an element. `boxed` renders it as a card at a fixed width on the page background; otherwise it keeps its on-screen size. */
-const capture = (el: HTMLElement, boxed = false): Promise<Blob> => oneCapture(() => captureNow(el, boxed));
+const capture = (el: HTMLElement, boxed = false): Promise<Blob> => oneCapture(async () => {
+  const progress = toast.loading("Preparing image…");
+  try {
+    await nextFrame();
+    await nextFrame();
+    return await captureNow(el, boxed);
+  } finally { toast.dismiss(progress); }
+});
+
+// Fonts, decoded images, Suspense boundaries and chart resizes can settle on different frames.
+async function waitForLayout(el: HTMLElement) {
+  let stable = 0;
+  const changes = new MutationObserver(() => { stable = 0; });
+  changes.observe(el, { childList: true, subtree: true, attributes: true, characterData: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const ready = async () => {
+    await document.fonts.ready;
+    while (!stopped && stable < 3) {
+      await nextFrame();
+      if (el.querySelector("[data-capture-pending]")) continue;
+      const images = Array.from(el.querySelectorAll("img")).filter(img => !img.complete);
+      if (images.length) await Promise.all(images.map(img => img.decode()));
+      stable++;
+    }
+  };
+  try {
+    await Promise.race([ready(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Image layout did not settle")), 8000);
+    })]);
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
+    changes.disconnect();
+  }
+}
 
 async function captureNow(el: HTMLElement, boxed: boolean): Promise<Blob> {
   const { domToBlob, domToCanvas } = await import("modern-screenshot");
-  const restore = boxed ? await layoutAtImageWidth(el) : undefined;
+  const restore = boxed ? layoutAtImageWidth(el) : undefined;
+  const restoreRows: (() => void)[] = [];
   try {
+    // Mount deferred evidence, then any virtual table rows it contains, only inside this capture.
+    flushSync(() => revealAll(el, restoreRows));
+    flushSync(() => revealAll(el, restoreRows));
+    await Promise.all([import("../charts/ChartView"), preloadMarkdown(), import("../ui/JsonTree")]);
+    el.setAttribute("data-capturing", "");
+    await waitForLayout(el);
     const margin = boxed ? IMAGE_MARGIN : 0;
     const w = Math.max(1, el.scrollWidth) + 2 * margin;
     const h = Math.max(1, el.scrollHeight) + 2 * margin;
@@ -138,7 +179,9 @@ async function captureNow(el: HTMLElement, boxed: boolean): Promise<Blob> {
     ctx.drawImage(inner, Math.round(margin * scale), Math.round(margin * scale));
     return await new Promise<Blob>((resolve, reject) => out.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("toBlob failed"))), "image/png"));
   } finally {
+    el.removeAttribute("data-capturing");
     restore?.();
+    flushSync(() => restoreRows.forEach(restore => restore()));
   }
 }
 

@@ -1,10 +1,12 @@
+import { whenQuiet } from "../../llm/local-timing.js";
+import { pickNotes } from "../../tools/memory-notes.js";
 import { z } from "zod";
 import { generateText, Output } from "ai";
 import type { Db } from "../../db/driver.js";
 import { CONFIG } from "../../config.js";
 import { resolveModel, utilityProviderOptions } from "../../llm/resolve.js";
 import { recordEachCall } from "../../llm/usage.js";
-import { countWords, makeMemoryExecute, MAX_NOTE_WORDS, unsafeMemory } from "../../tools/memory-executor.js";
+import { countWords, makeMemoryExecute, MAX_NOTE_WORDS } from "../../tools/memory-executor.js";
 import { protectedText } from "@tracer-sh/shared";
 import { memoryOperations } from "../../db/schema.js";
 import { isEmptyQuery, isFailedQuery, type ProviderQuery } from "../chat/query-records.js";
@@ -49,10 +51,28 @@ export function learningTrail(queries: ProviderQuery[]) {
   }));
 }
 
+const pending = new WeakMap<Db, Map<string, Promise<void>>>();
 export async function runMemoryAgent(opts: MemoryAgentOptions): Promise<void> {
-  const { providerType, db, existingMemories, collectedQueries, sessionId } = opts;
+  let active = pending.get(opts.db);
+  if (!active) pending.set(opts.db, active = new Map());
+  const trail = learningTrail(opts.collectedQueries);
+  const feedback = [...new Set(opts.reviewFeedback?.map(maskDetails))];
+  const key = JSON.stringify([opts.providerType, trail, feedback]);
+  const prior = active.get(key);
+  if (prior) {
+    await prior;
+    return markCompleted(opts.db, opts.sessionId);
+  }
+  const job = learn(opts, trail, feedback);
+  active.set(key, job);
+  try { await job; } finally { active.delete(key); }
+}
+
+async function learn(opts: MemoryAgentOptions, trail: ReturnType<typeof learningTrail>, feedback: string[]) {
+  const { providerType, db, existingMemories, sessionId } = opts;
 
   try {
+    await whenQuiet(db);
     const resolved = await resolveModel(db);
     if ("error" in resolved) return;
 
@@ -60,9 +80,9 @@ export async function runMemoryAgent(opts: MemoryAgentOptions): Promise<void> {
       SESSION_DATA_TAG,
       JSON.stringify({
         providerType,
-        existingNotes: existingMemories.flatMap(({ note }) => note && !unsafeMemory(note) ? [note] : []),
-        queries: learningTrail(collectedQueries),
-        reviewFeedback: [...new Set(opts.reviewFeedback?.map(maskDetails))],
+        existingNotes: pickNotes(existingMemories, JSON.stringify([trail, feedback])).notes.map(n => n.note),
+        queries: trail,
+        reviewFeedback: feedback,
       }),
     );
 
@@ -90,7 +110,7 @@ export async function runMemoryAgent(opts: MemoryAgentOptions): Promise<void> {
     console.warn(`[memory-agent] ${providerType} failed:`, errorLine(err));
   } finally {
     await markCompleted(db, sessionId);
-    void optimizeIfDue(db, providerType).catch((err) => console.warn("[memory-maintenance] failed:", errorLine(err)));
+    void whenQuiet(db).then(() => optimizeIfDue(db, providerType)).catch((err) => console.warn("[memory-maintenance] failed:", errorLine(err)));
   }
 }
 

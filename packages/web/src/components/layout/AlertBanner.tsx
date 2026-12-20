@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { Activity, Loader2, X } from "lucide-react";
 import { toast } from "sonner";
@@ -7,7 +8,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { Toaster } from "@/components/ui/sonner";
 import { detectBanners } from "../../lib/alert-banner";
 import { formatClock } from "../../lib/format";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 
 export const TOASTER_ID = "alerts";
 const DISMISSED_MS = 4000;
@@ -91,9 +92,10 @@ function AlertBanner({ brief, result, onOpen, onClose }: AlertBannerProps) {
  * It reads the session list the sidebar keeps fresh; `activeId` is the open session, which needs no banner.
  */
 export function useAlertBanners(open: (id: string) => void, activeId: string | null) {
+  const trpc = useTRPC();
   const isMobile = useIsMobile();
-  const utils = trpc.useUtils();
-  const list = trpc.sessions.list.useQuery().data;
+  const utils = useRpc();
+  const list = useQuery(trpc.sessions.list.queryOptions()).data;
   const known = useRef<ReadonlySet<string> | null>(null);
   const shown = useRef(new Set<string>());
   const latest = useRef({ open, isMobile });

@@ -51,7 +51,14 @@ function reviewed(name: string, input: unknown, output: unknown): { input: unkno
   };
 }
 
-export function clientMessages(messages: UIMessage[]): UIMessage[] {
+// Provider signatures belong to private model replay. They can be large, including on ordinary reads.
+function publicPart<T extends Event>(part: T): T {
+  if (!("providerMetadata" in part || "callProviderMetadata" in part || "resultProviderMetadata" in part)) return part;
+  const { providerMetadata: _, callProviderMetadata: _call, resultProviderMetadata: _result, ...visible } = part;
+  return visible as T;
+}
+
+export function clientMessages(messages: UIMessage[], { forModel = false } = {}): UIMessage[] {
   return messages.map((m) =>
     m.role !== "assistant"
       ? m
@@ -62,11 +69,13 @@ export function clientMessages(messages: UIMessage[]): UIMessage[] {
             .map((part) => {
               const p = part as Event;
               const name = part.type === "dynamic-tool" ? String(p.toolName) : part.type.slice(5);
-              if (!internal.has(name)) return part;
+              if (!internal.has(name)) return forModel ? part : publicPart(part);
               const result = reviewed(name, p.input, p.state === "output-available" ? p.output : undefined);
               return {
                 type: part.type,
                 toolCallId: p.toolCallId,
+                // Gemini requires its original tool signature on follow-ups. Keep it out of the public card.
+                ...(forModel && p.callProviderMetadata ? { callProviderMetadata: p.callProviderMetadata } : {}),
                 ...(part.type === "dynamic-tool" && { toolName: name }),
                 state: "output-available",
                 ...result,
@@ -81,11 +90,11 @@ export function clientStream() {
   return (event: Event): Event[] => {
     const { type, toolCallId: id, toolName } = event;
     if (typeof type !== "string" || type.startsWith("reasoning-")) return [];
-    if (typeof id !== "string") return [event];
+    if (typeof id !== "string") return [publicPart(event)];
     if (typeof toolName === "string" && internal.has(toolName) && type.startsWith("tool-input-"))
       pending.set(id, { name: toolName, input: event.input });
     const draft = pending.get(id);
-    if (!draft) return [event];
+    if (!draft) return [publicPart(event)];
     if (type === "tool-input-start") return [{ type, toolCallId: id, toolName: draft.name }];
     if (
       !["tool-input-error", "tool-output-error", "tool-output-available", "tool-output-denied"].includes(type) ||

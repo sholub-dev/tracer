@@ -1,3 +1,4 @@
+import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -5,7 +6,7 @@ import { SearchableOptions } from "@/components/common/SearchableSelect";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { useGcpProjectOptions, useInvalidateProviders } from "../../lib/hooks";
-import { trpc } from "../../lib/trpc";
+import { useTRPC } from "../../lib/trpc";
 
 interface GcpProjectPickerProps {
   projectId: string;
@@ -13,13 +14,14 @@ interface GcpProjectPickerProps {
 }
 
 export function GcpProjectPicker({ projectId, existingConfig }: GcpProjectPickerProps) {
+  const trpc = useTRPC();
   const [open, setOpen] = useState(false);
 
   const { options, isLoading } = useGcpProjectOptions(open);
-  const saveConfig = trpc.provider.saveConfig.useMutation({
+  const saveConfig = useMutation(trpc.provider.saveConfig.mutationOptions({
     onSuccess: useInvalidateProviders(),
     onError: (e) => toast.error(e.message),
-  });
+  }));
 
   return (
     <Popover open={open} onOpenChange={setOpen}>

@@ -24,6 +24,8 @@ export function diagnosticText(review?: (text: string) => Promise<boolean>, requ
   }
   return new TransformStream<Part, Part>({
     async transform(p, out) {
+      // Anthropic now emits response metadata as a custom part. It isn't conversation content.
+      if (p.type === "custom" && p.kind === "anthropic.message_start") return;
       // Investigation narratives are drafts. A later verified finding is
       // the only conclusion, including on a resumed or interrupted turn.
       if (requireCard && p.type === "tool-call" && p.toolName !== "ask_user") read = true;

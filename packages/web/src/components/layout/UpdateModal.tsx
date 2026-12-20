@@ -1,8 +1,9 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { trpc } from "../../lib/trpc";
+import { useTRPC } from "../../lib/trpc";
 import { WEB_CONFIG } from "../../lib/config";
 import { serverFetch } from "../../lib/server-fetch";
 
@@ -32,9 +33,10 @@ function CommandBlock({ command }: { command: string }) {
 }
 
 export function UpdateModal({ open, onClose }: UpdateModalProps) {
-  const updateCheck = trpc.update.check.useQuery(undefined, {
+  const trpc = useTRPC();
+  const updateCheck = useQuery(trpc.update.check.queryOptions(undefined, {
     staleTime: WEB_CONFIG.updateCheckStaleTimeMs,
-  });
+  }));
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,7 +50,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
         ? "git pull && pnpm install && pnpm build"
         : "npm install -g tracer-sh@latest";
 
-  const perform = trpc.update.perform.useMutation({
+  const perform = useMutation(trpc.update.perform.mutationOptions({
     onSuccess: (res) => {
       if (res.ok) {
         // The launcher restarts the server; reload once it answers to pick up the new UI build.
@@ -59,7 +61,7 @@ export function UpdateModal({ open, onClose }: UpdateModalProps) {
       }
     },
     onError: (err) => setError(err.message),
-  });
+  }));
 
   const updating = perform.isPending || restarting;
 

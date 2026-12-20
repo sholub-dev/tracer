@@ -2,7 +2,7 @@ import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { unixNow } from "@tracer-sh/shared";
 import { runInTransaction, type Db } from "../db/driver.js";
 import { chatSessions, monitors, monitorTriggers, sessionTimers } from "../db/schema.js";
-import { sessionChanged } from "../lib/session-events.js";
+import { sessionChanged, changed } from "../lib/session-events.js";
 import type { MonitorDraft } from "./validate.js";
 
 /** Window ends whose check failed, per monitor: the next tick skips that window. An edit or delete makes the monitor retry at once. */
@@ -28,7 +28,7 @@ async function clearSessionTimers(db: Db, monitorId: string): Promise<void> {
   const ids = await sessionIdsOf(db, monitorId);
   if (ids.length === 0) return;
   await db.delete(sessionTimers).where(inArray(sessionTimers.sessionId, ids)).run();
-  sessionChanged(...ids);
+  for (const id of ids) changed("timer", id);
 }
 
 export async function saveMonitor(db: Db, id: string, draft: MonitorDraft & { name: string }): Promise<void> {
@@ -45,6 +45,7 @@ export async function saveMonitor(db: Db, id: string, draft: MonitorDraft & { na
   };
   await db.insert(monitors).values({ ...fields, id })
     .onConflictDoUpdate({ target: monitors.id, set: fields }).run();
+  changed("monitors");
 }
 
 export async function setMonitorToggles(
@@ -62,6 +63,7 @@ export async function setMonitorToggles(
     .returning({ name: monitors.name, enabled: monitors.enabled, alertEnabled: monitors.alertEnabled }).get();
   if (!row) return { error: "Monitor not found", code: "NOT_FOUND" };
   if (toggles.run === false || toggles.alert === false) await clearSessionTimers(db, id);
+  changed("monitors");
   return { name: row.name, run: row.enabled === 1, alert: row.alertEnabled !== 0 };
 }
 
@@ -81,5 +83,6 @@ export async function deleteMonitor(db: Db, activeStreams: ReadonlyMap<string, u
   });
   failedWindowEnds.delete(id);
   sessionChanged(...sessionIds);
+  changed("monitors");
   return monitor;
 }

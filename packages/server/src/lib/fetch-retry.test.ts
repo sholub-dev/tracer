@@ -78,3 +78,10 @@ test("fetchText returns the body and ends the caller link", async () => {
   assert.deepEqual(out, { ok: false, status: 404, statusText: "Not Found", text: "body" });
   ctrl.abort();
 });
+
+test("long rate limit requests return the rate limit instead of retrying too early", async () => {
+  const calls = script(new Response("", { status: 429, headers: { "Retry-After": "30" } }), new Response("ok"));
+  const result = await fetchWithRetry("https://x.test", {}, { timeoutMs: 1000 });
+  assert.equal(result.status, 429);
+  assert.equal(calls(), 1);
+});

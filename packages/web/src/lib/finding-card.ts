@@ -99,8 +99,15 @@ const succeeded = (p: { state?: string; output?: unknown }) => p.state === "outp
 
 /** Resolve citations by title. Ambiguous successful reads stay in the activity list. */
 export function matchSources<T extends { input?: unknown; state?: string; output?: unknown; toolCallId?: string }>(sources: string[], parts: ReadonlyArray<T>, cited?: Set<string>): (T | undefined)[] {
+  const byTitle = new Map<string, T[]>();
+  for (const part of parts) {
+    const title = str((part.input as { title?: unknown } | undefined)?.title).toLowerCase();
+    const list = byTitle.get(title);
+    if (list) list.push(part);
+    else byTitle.set(title, [part]);
+  }
   return sources.map((s) => {
-    const titled = parts.filter((p) => str((p.input as { title?: unknown } | undefined)?.title).toLowerCase() === s.toLowerCase());
+    const titled = byTitle.get(s.toLowerCase()) ?? [];
     if (cited) {
       const verified = titled.filter(p => p.toolCallId && cited.has(p.toolCallId) && succeeded(p));
       return verified.length === 1 ? verified[0] : undefined;

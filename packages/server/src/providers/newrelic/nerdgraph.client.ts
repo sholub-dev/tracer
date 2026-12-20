@@ -30,7 +30,7 @@ export interface AiIssuesFilter {
   conditionIds?: number[];
 }
 
-const AI_ISSUES_MAX_PAGES = 10;
+const AI_ISSUES_DEFAULT_PAGES = 10;
 const NRQL_TIMEOUT_S = 60;
 const NRQL_FETCH_TIMEOUT_MS = 65_000;
 const NRQL_TIMEOUT_MESSAGE = "The query timed out: narrow the window, add a WHERE clause or aggregate";
@@ -109,18 +109,18 @@ export class NerdGraphClient {
       } } } }
     }`, { name }, { signal });
     const search = res.data?.actor.account.alerts.nrqlConditionsSearch;
-    if (!search || search.nextCursor) throw new Error("Incomplete condition list. Use a more specific condition name.");
+    if (!search || search.nextCursor) throw new Error("Incomplete condition list. This tool does not support paging. Use a more specific condition name.");
     return search.nrqlConditions.map((c) => ({
       name: c.name, query: c.nrql.query, terms: c.terms, isStatic: c.__typename === "AlertsNrqlStaticCondition",
     }));
   }
 
   async aiIssues(filter: AiIssuesFilter, startMs: number, endMs: number): Promise<AiIssue[]> {
-    return (await this.aiIssuesPage(filter, startMs, endMs)).issues;
+    return (await this.aiIssuesPage(filter, startMs, endMs, undefined, Infinity)).issues;
   }
 
   /** `truncated` is true when the page cap stopped the read before the last issue. */
-  async aiIssuesPage(filter: AiIssuesFilter, startMs: number, endMs: number): Promise<{ issues: AiIssue[]; truncated: boolean }> {
+  async aiIssuesPage(filter: AiIssuesFilter, startMs: number, endMs: number, signal?: AbortSignal, pages?: number, after?: string): Promise<{ issues: AiIssue[]; truncated: boolean; nextCursor?: string }> {
     const query = `query($accountId: Int!, $filter: AiIssuesFilterIssues, $tw: TimeWindowInput, $cursor: String) {
       actor {
         account(id: $accountId) {
@@ -135,15 +135,19 @@ export class NerdGraphClient {
     }`;
     type Page = { data?: { actor: { account: { aiIssues: { issues: { nextCursor: string | null; issues: AiIssue[] | null } } } } } };
     const issues: AiIssue[] = [];
-    let cursor: string | null = null;
-    for (let page = 0; page < AI_ISSUES_MAX_PAGES; page++) {
-      const res: Page = await this.graphql<Page>(query, { filter, tw: { startTime: startMs, endTime: endMs }, cursor }, { optIn: "AiIssues" });
+    let cursor: string | null = after ?? null;
+    const seen = new Set<string>();
+    for (let page = 0; page < (pages ?? AI_ISSUES_DEFAULT_PAGES); page++) {
+      if (signal?.aborted) throw signal.reason;
+      if (cursor) seen.add(cursor);
+      const res: Page = await this.graphql<Page>(query, { filter, tw: { startTime: startMs, endTime: endMs }, cursor }, { optIn: "AiIssues", signal });
       const result = res.data?.actor.account.aiIssues.issues;
-      issues.push(...(result?.issues ?? []));
+      if (!result || !Array.isArray(result.issues)) throw new Error("Issue page unavailable");
+      issues.push(...result.issues);
       cursor = result?.nextCursor ?? null;
       if (!cursor) break;
+      if (seen.has(cursor)) throw new Error("Issue cursor did not advance. Coverage is incomplete.");
     }
-    if (cursor) console.warn(`[newrelic] aiIssues stopped after ${AI_ISSUES_MAX_PAGES} pages; later issues were not read`);
-    return { issues, truncated: cursor !== null };
+    return { issues, truncated: !!cursor, ...(cursor && { nextCursor: cursor }) };
   }
 }

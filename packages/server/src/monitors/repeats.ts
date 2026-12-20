@@ -180,8 +180,8 @@ export function readPastSessionTool(load: () => PastSession[] | Promise<PastSess
 }
 
 /** For follow-up chats in a monitor session: the past sessions as of its firing. */
-export async function pastSessionToolFor(db: Db, sessionId: string): Promise<ReturnType<typeof readPastSessionTool> | null> {
-  const session = await db.select({ kind: chatSessions.kind }).from(chatSessions).where(eq(chatSessions.id, sessionId)).get();
+export async function pastSessionToolFor(db: Db, sessionId: string, kind?: string): Promise<ReturnType<typeof readPastSessionTool> | null> {
+  const session = kind ? { kind } : await db.select({ kind: chatSessions.kind }).from(chatSessions).where(eq(chatSessions.id, sessionId)).get();
   if (session?.kind !== SESSION_KIND.MONITOR) return null;
   const trigger = await db
     .select({ monitorId: monitorTriggers.monitorId, triggeredAt: monitorTriggers.triggeredAt, groups: monitorTriggers.groups })

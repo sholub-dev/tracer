@@ -4,7 +4,7 @@ import type { Context } from "../trpc/context.js";
 import { alertIssues, chatSessions, monitors, monitorTriggers, sessionTimers, syncRows } from "../db/schema.js";
 import type { Db } from "../db/driver.js";
 import { startAgentSession } from "../agents/start-session.js";
-import { sessionChanged } from "../lib/session-events.js";
+import { sessionChanged, timerListeners } from "../lib/session-events.js";
 import { pendingResume } from "../lib/pending-resume.js";
 import { pendingFiringsChanged } from "../lib/firing-events.js";
 import { CONFIG } from "../config.js";
@@ -12,7 +12,7 @@ import { decodeMessages } from "../lib/messages-codec.js";
 import { failedWindowEnds, LOCAL_DEVICE, triggerOf } from "./store.js";
 import { evaluateGroups, extractGroups, isNoData, parseCondition, type Group } from "./condition.js";
 import { classifyGroups, parseTriggerGroups, pastSessions, pastSummary, readOutcome, readPastSessionTool, saveOutcome, type Outcome, type PastSession, type TriggerGroup } from "./repeats.js";
-import { withTimeout } from "../lib/with-timeout.js";
+import { monitorQuery } from "./validate.js";
 import { getTimezone } from "../lib/current-context.js";
 import { dismissalPost, monitorAlert, readSlackConfig } from "../integrations/slack.js";
 import { ALERT_DATA_RULE, ALERT_DATA_TAG, dismissAlertTool, MONITOR_ROLE, reportAlertSummaryTool, summaryInstruction } from "./alert-summary.js";
@@ -267,8 +267,8 @@ async function continuesSkip(db: Db, monitorId: string, window: { start: number 
 }
 
 async function checkMonitor(context: Context, monitor: Monitor, window: { start: number; end: number }, start: typeof startAgentSession): Promise<void> {
-  await context.providers.whenLoaded();
-  await context.providers.reconnectDisconnected();
+  await context.providers.whenLoaded(monitor.provider);
+  await context.providers.reconnectDisconnected(monitor.provider);
   const provider = context.providers.getProvider(monitor.provider);
   if (!provider?.connected) {
     // No backoff: cheap, and the provider can connect on a later check. An unchanged status is not written again.
@@ -285,11 +285,8 @@ async function checkMonitor(context: Context, monitor: Monitor, window: { start:
 
   let result: unknown;
   try {
-    result = await withTimeout(
-      provider.executeRawQuery(substituteWindow(monitor.provider, monitor.query, window.start, window.end)),
-      CONFIG.monitorQueryTimeoutMs,
-      `monitor "${monitor.name}"`,
-    );
+    const query = substituteWindow(monitor.provider, monitor.query, window.start, window.end);
+    result = await monitorQuery(provider, query, `monitor "${monitor.name}"`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(`[monitor] "${monitor.name}" query error:`, message);
@@ -365,10 +362,10 @@ async function checkMonitor(context: Context, monitor: Monitor, window: { start:
   if (pending) pendingFiringsChanged();
 }
 
-const deadlines = new Map<string, { timer: ReturnType<typeof setTimeout>; at: number }>();
+const deadlines = new Map<string, { timer: ReturnType<typeof setTimeout>; at: number; context: Context }>();
 
-function scheduleDeadline(context: Context, triggerId: string, start: typeof startAgentSession): void {
-  const ms = CONFIG.monitorFiringConfirmSeconds * 1000;
+function scheduleDeadline(context: Context, triggerId: string, start: typeof startAgentSession, ms = CONFIG.monitorFiringConfirmSeconds * 1000): void {
+  clearTimeout(deadlines.get(triggerId)?.timer);
   const timer = setTimeout(() => {
     resolveFiring(context, triggerId, "start", start)
       .catch((err) => console.error("[monitor] firing start failed:", err instanceof Error ? err.message : err));
@@ -376,7 +373,7 @@ function scheduleDeadline(context: Context, triggerId: string, start: typeof sta
   // A restart before the deadline finds the row pending and settles it; the timer must not keep the process alive.
   timer.unref?.();
   // The countdown starts when the row exists, not at triggeredAt: the issue lookup before the insert can take seconds.
-  deadlines.set(triggerId, { timer, at: Date.now() + ms });
+  deadlines.set(triggerId, { timer, at: Date.now() + ms, context });
 }
 
 /** Starts the session of a claimed firing. Returns an error text when it did not start; the firing is then removed. */
@@ -497,12 +494,11 @@ export async function pendingFirings(db: Db): Promise<PendingFiring[]> {
 }
 
 async function runMonitors(
-  context: Context, start: typeof startAgentSession, windowFor: (monitor: Monitor) => { start: number; end: number } | null,
+  context: Context, start: typeof startAgentSession, windowFor: (monitor: Monitor) => { start: number; end: number } | null, catchUp = false,
 ): Promise<void> {
   const enabled = await context.db.select().from(monitors).where(eq(monitors.enabled, 1)).all();
   const queue = [...enabled];
-  const runOne = async (monitor: Monitor) => {
-    const window = windowFor(monitor);
+  const runOne = async (monitor: Monitor, window: { start: number; end: number } | null) => {
     // A failed window is retried at the next clock boundary, not every tick; the next window still starts at lastCheckedAt.
     if (!window || failedWindowEnds.get(monitor.id) === window.end) return;
     try {
@@ -514,7 +510,19 @@ async function runMonitors(
   };
   // A few workers share the queue, so many due monitors do not hit the data sources at once.
   const worker = async () => {
-    for (let monitor = queue.shift(); monitor; monitor = queue.shift()) await runOne(monitor);
+    for (let monitor = queue.shift(); monitor; monitor = queue.shift()) {
+      const window = windowFor(monitor);
+      // A count in the open period cannot cover an earlier missed boundary without changing its threshold.
+      // Incident checks already reach back across the sleep in one query.
+      if (catchUp && !isIncidentQuery(monitor.query)) {
+        const due = nextWindow(monitor.lastCheckedAt, monitor.frequencySeconds, unixNow(), ingestLagSeconds(monitor.query));
+        if (due && (!window || due.start < window.start)) {
+          await runOne(monitor, due);
+          if (!window || window.end - due.end <= CONFIG.monitorOpenSkipSeconds) continue;
+        }
+      }
+      await runOne(monitor, window);
+    }
   };
   await Promise.all(Array.from({ length: CONFIG.monitorMaxConcurrentChecks }, worker));
 }
@@ -525,9 +533,9 @@ export async function runDueMonitors(context: Context, start = startAgentSession
 }
 
 /** Checks every enabled monitor now, whether a clock boundary passed or not. Only the iOS app calls it, when it opens. */
-export async function runMonitorsNow(context: Context, start = startAgentSession): Promise<void> {
+export async function runMonitorsNow(context: Context, start = startAgentSession, catchUp = false): Promise<void> {
   const now = unixNow();
-  await runMonitors(context, start, (m) => openWindow(m.lastCheckedAt, m.frequencySeconds, now, ingestLagSeconds(m.query), isIncidentQuery(m.query)));
+  await runMonitors(context, start, (m) => openWindow(m.lastCheckedAt, m.frequencySeconds, now, ingestLagSeconds(m.query), isIncidentQuery(m.query)), catchUp);
 }
 
 /**
@@ -567,24 +575,80 @@ export async function tickWork(db: Db, now = unixNow()): Promise<{ monitors: boo
 export class MonitorScheduler {
   private interval: ReturnType<typeof setInterval> | null = null;
   private tickPromise: Promise<void> | null = null;
-  private started = false;
   private lastPrune = 0;
+  private wake?: ReturnType<typeof setTimeout>;
+  private checking?: Promise<void>;
+  private recheck = false;
+  private foreground = false;
+  private waitedForProviders = false;
 
   constructor(private context: Context) {}
 
   start(): void {
     if (this.interval) return;
-    console.log(`MonitorScheduler started (tick every ${CONFIG.monitorTickIntervalMs / 1000}s)`);
-    this.interval = setInterval(() => this.tick(), CONFIG.monitorTickIntervalMs);
-    // The iOS app restarts the scheduler on each return to the foreground; due monitors run then, not a tick later.
-    // The first start waits one interval, so providers can connect before monitors and timers run.
-    if (this.started) this.tick();
-    this.started = true;
+    this.interval = setInterval(() => {
+      this.checkDeadlines();
+      this.tick();
+    }, CONFIG.monitorTickIntervalMs);
+    timerListeners.add(this.checkDeadlines);
+    this.checkDeadlines();
   }
 
-  /** Checks every monitor now, then does the normal tick work. Waits for a tick in flight instead of dropping the check. */
+  // Restored firings and timers have their own clock, independent of monitor and watch network requests.
+  private checkDeadlines = () => {
+    if (!this.interval) return;
+    if (this.checking) { this.recheck = true; return; }
+    clearTimeout(this.wake);
+    this.checking = this.deadlines().catch((err) => console.error("Scheduler deadline error:", err)).finally(() => {
+      this.checking = undefined;
+      if (this.recheck) {
+        this.recheck = false;
+        this.checkDeadlines();
+      }
+    });
+  };
+
+  private async deadlines() {
+    const { db } = this.context;
+    const { next, pending } = await db.select({
+      next: sql<number | null>`min(${sessionTimers.fireAt})`,
+      pending: sql<number>`EXISTS (SELECT 1 FROM monitor_triggers WHERE status = 'pending' AND device_id = ${LOCAL_DEVICE})`,
+    }).from(sessionTimers).get() ?? {};
+    if (!this.interval) return;
+    if (pending) {
+      for (const { id, remainingMs } of await pendingFirings(db)) {
+        if (!this.interval) return;
+        if (!deadlines.has(id)) scheduleDeadline(this.context, id, startAgentSession, remainingMs);
+      }
+    }
+    if (next == null) return;
+    if (next <= unixNow()) {
+      const { providers } = this.context;
+      if (!this.waitedForProviders && !providers.getAllProviders().some(p => p.connected) && providers.whenLoaded) {
+        this.waitedForProviders = true;
+        await providers.whenLoaded(undefined, true);
+        if (!this.interval) return;
+      }
+      await fireDueTimers(this.context, startAgentSession, pendingResume);
+      if (!this.interval) return;
+      // A busy final check can stay due for its grace period. Never spin on that row.
+      this.recheck = false;
+      this.wake = setTimeout(this.checkDeadlines, 500);
+    } else {
+      const delay = next * 1000 - Date.now();
+      if (delay <= CONFIG.monitorTickIntervalMs) this.wake = setTimeout(this.checkDeadlines, delay);
+    }
+  }
+
+  /** One foreground pass, even if several lifecycle events arrive while another tick finishes. */
   checkNow(): void {
-    this.track((this.tickPromise ?? Promise.resolve()).then(() => this.run(runMonitorsNow)));
+    if (!this.checking) this.checkDeadlines();
+    if (!this.interval || this.foreground) return;
+    this.foreground = true;
+    this.track((this.tickPromise ?? Promise.resolve()).then(() => {
+      this.foreground = false;
+      if (this.interval) return this.run(ctx => runMonitorsNow(ctx, startAgentSession, true));
+    }));
   }
 
   private tick(): void {
@@ -601,9 +665,7 @@ export class MonitorScheduler {
     return tickWork(this.context.db)
       .then(async (work) => {
         if (work.monitors) await checkMonitors(this.context);
-        if (work.firings) await settlePendingFirings(this.context);
         if (work.issues) await checkWatches(this.context);
-        if (work.timers) await fireDueTimers(this.context);
       })
       .then(() => this.pruneWhenDue())
       .catch((err) => console.error("MonitorScheduler tick error:", err));
@@ -624,9 +686,17 @@ export class MonitorScheduler {
       clearInterval(this.interval);
       this.interval = null;
     }
+    timerListeners.delete(this.checkDeadlines);
+    clearTimeout(this.wake);
+    await this.checking;
     if (this.tickPromise) {
       console.log("MonitorScheduler waiting for current tick to finish...");
       await this.tickPromise;
+    }
+    if (!this.interval) for (const [id, deadline] of deadlines) {
+      if (deadline.context !== this.context) continue;
+      clearTimeout(deadline.timer);
+      deadlines.delete(id);
     }
     console.log("MonitorScheduler stopped");
   }

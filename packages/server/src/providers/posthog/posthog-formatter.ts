@@ -1,7 +1,7 @@
 // ── HogQL response → row objects + token-efficient CSV (for the LLM) ──
 
 import type { HogQLQueryResponse } from "./types.js";
-import { MAX_ARRAY_ITEMS, MAX_RESULT_CHARS, clipCell, csvBlock } from "../../lib/result-format.js";
+import { MAX_ARRAY_ITEMS, MAX_RESULT_CHARS, clipCell, compactTable } from "../../lib/result-format.js";
 
 /** Suffix repeated column names (`count()`, `count()` -> `count()`, `count()_2`) so no column overwrites another. */
 function uniqueNames(columns: string[]): string[] {
@@ -102,7 +102,7 @@ export function toChartRows(rows: Record<string, unknown>[]): Record<string, unk
 
 function fmtVal(v: unknown): string {
   if (v == null) return "null";
-  if (typeof v === "number") return Number.isInteger(v) ? String(v) : Math.abs(v) < 1 ? Number(v.toPrecision(3)).toString() : v.toFixed(2);
+  if (typeof v === "number") return String(v);
   if (Array.isArray(v)) {
     const items = v.slice(0, MAX_ARRAY_ITEMS).map((x) => (x !== null && typeof x === "object" ? JSON.stringify(x) : String(x)));
     const more = v.length > MAX_ARRAY_ITEMS ? `; … +${v.length - MAX_ARRAY_ITEMS} more` : "";
@@ -153,10 +153,8 @@ function outerLimit(query: string): number | null {
 export function formatHogqlCsv(rows: Record<string, unknown>[], query?: string): string {
   if (rows.length === 0) return "No results.";
 
-  const headers = Object.keys(rows[0]);
-  let out = csvBlock(headers, rows.map((r) => () => headers.map((k) => fmtVal(r[k]))), {
-    cut: (shown, total) => `\n(Showing ${shown} of ${total} rows; the rest do not fit the ${MAX_RESULT_CHARS}-character result cap. Aggregate, narrow the window or lower the LIMIT to see the rest.)`,
-  });
+  const headers = [...new Set(rows.flatMap(r => Object.keys(r)))];
+  let out = compactTable(rows, headers, fmtVal, (shown, total) => `\n(Showing ${shown} of ${total} rows; the rest do not fit the ${MAX_RESULT_CHARS}-character result cap. Use read_result for saved rows, or narrow the query.)`);
   // A result that fills the query's row limit, explicit or default, can be cut short.
   const limit = query === undefined ? null : outerLimit(query);
   if (rows.length === limit) out += `\n(The result fills the query's row limit of ${limit}; there can be more. This is not a total.)`;

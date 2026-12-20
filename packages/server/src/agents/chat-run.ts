@@ -32,7 +32,7 @@ export function monitorChatRunOptions(context: Context): RunOptions {
   return {
     scope: MONITOR_CHAT_SCOPE,
     retryDelaysMs: CONFIG.chatRetryDelaysMs,
-    collectTools: (sessionId) => collectMonitorTools(context.providers, context.db, context.activeStreams, sessionId),
+    collectTools: (sessionId, turn) => collectMonitorTools(context.providers, context.db, context.activeStreams, sessionId, turn),
     sessionTitle: firstUserMessageTitle,
   };
 }
@@ -59,14 +59,14 @@ export async function buildRunOptions(context: Context, spec: RunSpec): Promise<
     retryDelaysMs,
     // Slack and the triage read the card, so only a monitor run has to end with one.
     requireFinding: monitor,
-    collectTools: async () => {
+    collectTools: async (_, turn) => {
       // Provider access is read-only for both interactive and scheduled investigations.
-      const collected = await collectChatTools(context.providers, context.db, sessionId, mode, scopedProvider);
+      const collected = await collectChatTools(context.providers, context.db, sessionId, mode, scopedProvider, turn);
       const afterComplete: typeof collected.afterComplete = onComplete
         ? (params) => { collected.afterComplete?.(params); onComplete({}); }
         : collected.afterComplete;
       if (!collected.tools) return { ...collected, afterComplete };
-      const readPast = await pastSessionToolFor(context.db, sessionId);
+      const readPast = monitor ? await pastSessionToolFor(context.db, sessionId, kind) : null;
       return {
         ...collected,
         tools: withSessionTools(collected.tools, context.db, sessionId, { ...(readPast ? { read_past_session: readPast } : {}), ...rerun?.tools, ...extras }, monitor && (!interactive || !!onComplete), !!interactive),
@@ -79,7 +79,7 @@ export async function buildRunOptions(context: Context, spec: RunSpec): Promise<
 }
 
 /** The options of a chat turn: kind and scope come from the saved session, scope falls back to the toggle's value. */
-export async function chatRunOptions(context: Context, id: string, scope?: string): Promise<RunOptions> {
-  const row = await context.db.select({ kind: chatSessions.kind }).from(chatSessions).where(eq(chatSessions.id, id)).get();
-  return buildRunOptions(context, { sessionId: id, kind: row?.kind, scope, interactive: true });
+export async function chatRunOptions(context: Context, id: string, scope?: string, kind?: string | null): Promise<RunOptions> {
+  if (kind === undefined) kind = (await context.db.select({ kind: chatSessions.kind }).from(chatSessions).where(eq(chatSessions.id, id)).get())?.kind;
+  return buildRunOptions(context, { sessionId: id, kind, scope, interactive: true });
 }

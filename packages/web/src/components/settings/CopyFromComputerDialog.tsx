@@ -1,3 +1,4 @@
+import { useQuery, useMutation } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 
@@ -12,27 +13,28 @@ import {
 import { Button } from "@/components/ui/button";
 import { setCopyLink, useCopyLink } from "../../lib/copy-link";
 import { isSyncOver, modeText } from "../../lib/sync-steps";
-import { trpc } from "../../lib/trpc";
+import { useTRPC, useRpc } from "../../lib/trpc";
 import { SyncProgress } from "./SyncProgress";
 
 export function CopyFromComputerDialog() {
+  const trpc = useTRPC();
   const link = useCopyLink();
-  const utils = trpc.useUtils();
+  const utils = useRpc();
   const [started, setStarted] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const receive = trpc.transfer.receive.useMutation({
+  const receive = useMutation(trpc.transfer.receive.mutationOptions({
     onSuccess: (session) => {
-      utils.transfer.receiveStatus.setData(undefined, session);
+      utils.cache.setQueryData(utils.trpc.transfer.receiveStatus.queryKey(undefined), session);
       setStarted(true);
     },
     onError: (e) => setError(e.message),
-  });
-  const cancel = trpc.transfer.cancelReceive.useMutation();
-  const inspect = trpc.transfer.inspect.useQuery({ link: link ?? "" }, { enabled: !!link && !started, retry: false });
-  const { data: status } = trpc.transfer.receiveStatus.useQuery(undefined, {
+  }));
+  const cancel = useMutation(trpc.transfer.cancelReceive.mutationOptions());
+  const inspect = useQuery(trpc.transfer.inspect.queryOptions({ link: link ?? "" }, { enabled: !!link && !started, retry: false }));
+  const { data: status } = useQuery(trpc.transfer.receiveStatus.queryOptions(undefined, {
     enabled: started,
     refetchInterval: (q) => (q.state.data && isSyncOver(q.state.data.phase) ? false : 700),
-  });
+  }));
   const { mode, name, address } = inspect.data ?? { mode: null, name: "", address: "" };
   const computer = name || address || "your computer";
 
@@ -42,7 +44,7 @@ export function CopyFromComputerDialog() {
 
   useEffect(() => {
     // The last sync time shows on the settings page behind the dialog.
-    if (over) void utils.transfer.lastSync.invalidate();
+    if (over) void utils.cache.invalidateQueries(utils.trpc.transfer.lastSync.queryFilter());
   }, [over, utils]);
 
   const close = () => {

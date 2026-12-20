@@ -11,6 +11,7 @@ export type RenderView = (options?: MessageViewOptions) => ReactNode;
 export const MessageRow = memo(function MessageRow({
   msg,
   msgIndex,
+  lastRow,
   isAnimating,
   compact,
   renderMessage,
@@ -20,6 +21,7 @@ export const MessageRow = memo(function MessageRow({
 }: {
   msg: UIMessage;
   msgIndex: number;
+  lastRow?: boolean;
   isAnimating: boolean;
   compact: boolean;
   renderMessage?: (msg: UIMessage, index: number, view: RenderView) => ReactNode;
@@ -33,7 +35,7 @@ export const MessageRow = memo(function MessageRow({
   );
   // No content-visibility here: a skipped reply takes its real height only as it scrolls into view, and that moves the view under the reader.
   return (
-    <div data-role={msg.role}>
+    <div data-index={msgIndex} data-role={msg.role} data-last-row={lastRow || undefined}>
       <ErrorBoundary resetKey={msg}>{renderMessage ? renderMessage(msg, msgIndex, view) : view()}</ErrorBoundary>
     </div>
   );

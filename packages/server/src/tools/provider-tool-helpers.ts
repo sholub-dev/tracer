@@ -9,6 +9,7 @@ import type { Db } from "../db/driver.js";
 import { memoryOperations } from "../db/schema.js";
 import { runMemoryAgent } from "../agents/utility/memory.js";
 import { injectMemories, type ProviderQuery } from "../agents/chat/query-records.js";
+import { withOriginal } from "../lib/observations.js";
 import { capQuery } from "../lib/messages-codec.js";
 import { beginAnalysisTool, ANALYSIS_TOOL_NAME } from "./analysis-tool.js";
 import { fence, TOOL_RESULT_TAG } from "../lib/fence.js";
@@ -29,13 +30,17 @@ export function toolModelOutput(output: unknown): { type: "text"; value: string 
   if (output && typeof output === "object" && "analysis" in output) {
     // Analysis carries raw query data, so a tag inside it must not end the wrapper.
     const { analysis, parts } = output as { analysis: string; parts?: { results?: unknown; totalRows?: number }[] };
-    const incomplete = parts?.some(({ results, totalRows }) => {
+    const incomplete = ("truncated" in output && output.truncated) || parts?.some(({ results, totalRows }) => {
       if (Array.isArray(results)) return totalRows !== undefined && totalRows > results.length;
       const page = results as Record<string, unknown> | null;
       return page?.nextPageToken || page?.next_page_token || page?.hasMore || page?.has_more || page?.truncated;
     });
-    const text = incomplete ? analysis + "\nSaved rows are incomplete. Check pagination and coverage." : analysis;
-    return { type: "text", value: fence(TOOL_RESULT_TAG, text) };
+    const { observationId, coverage } = output as { observationId?: string; coverage?: string };
+    // The public table may be shorter than the model's formatted evidence.
+    // Its display window is independent of both provider and formatter coverage.
+    const text = incomplete && !observationId ? analysis + "\nSaved rows are incomplete. Check pagination and coverage." : analysis;
+    const prefix = coverage ? `${observationId ? "Result " + observationId + " · " : ""}${coverage}\n` : "";
+    return { type: "text", value: fence(TOOL_RESULT_TAG, prefix + text) };
   }
   if (output && typeof output === "object" && "error" in output) {
     // Error text comes from the data source too.
@@ -123,7 +128,7 @@ export function queryTool(opts: {
   description: string;
   queryDescription: string;
   collectedQueries: ProviderQuery[];
-  run: (query: string, signal: AbortSignal | undefined) => Promise<{ rows: unknown; analysis: string; window?: { begin: number; end: number } }>;
+  run: (query: string, signal: AbortSignal | undefined) => Promise<{ rows: unknown; original?: unknown; truncated?: boolean; coverage?: string; executedQuery?: string; analysis: string; window?: { begin: number; end: number } }>;
   errorMessage?: (err: unknown, query: string) => string;
 }): Tool {
   const { collectedQueries, run, errorMessage = err => (err instanceof Error ? err.message : String(err)) } = opts;
@@ -144,20 +149,19 @@ export function queryTool(opts: {
       const signal = options?.abortSignal;
       const active = pending.get(query);
       try {
-        if (!refresh && active && active.signal === signal && !signal?.aborted) {
-          const { rows, analysis, observedAt, window } = await active.result;
-          return {
-            parts: [capQuery({ type: "query" as const, query, results: rows, observedAt, ...(window && { window }) })],
-            analysis: "Same observation as a concurrent read. This is not independent evidence.\n" + analysis,
-          };
-        }
-        const result = run(query, signal).then(data => ({ ...data, observedAt: Date.now() }));
+        const shared = !refresh && active && active.signal === signal && !signal?.aborted;
+        const result = shared ? active.result : run(query, signal).then(data => ({ ...data, observedAt: Date.now() }));
         if (!refresh && !active) pending.set(query, { signal, result });
-        const { rows, analysis, observedAt, window } = await result.finally(() => {
+        const { rows, analysis, observedAt, window, original, executedQuery, truncated, coverage } = await result.finally(() => {
           if (pending.get(query)?.result === result) pending.delete(query);
         });
-        collectedQueries.push({ query, results: rows });
-        return { parts: [capQuery({ type: "query" as const, query, results: rows, observedAt, ...(window && { window }) })], analysis };
+        if (!shared) collectedQueries.push({ query, results: rows });
+        return withOriginal({
+          parts: [capQuery({ type: "query" as const, query: executedQuery ?? query, results: rows, observedAt, ...(window && { window }) })],
+          analysis: shared ? "Same observation as a concurrent read. This is not independent evidence.\n" + analysis : analysis,
+          ...(truncated && { truncated }),
+          ...(coverage && { coverage }),
+        }, original ?? rows);
       } catch (err) {
         const message = errorMessage(err, query);
         collectedQueries.push({ query, results: { error: message } });

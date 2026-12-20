@@ -73,10 +73,13 @@ const runNrql = async (provider: NewRelicProvider, query: string) => {
   return (await tools.execute_nrql.execute({ query }, { toolCallId: "c" })).analysis as string;
 };
 
-test("execute_nrql appends the window and New Relic messages", async () => {
-  const text = await runNrql(nrql({ window: { begin: 1_700_000_000_000, end: 1_700_003_600_000 }, messages: ["Results are sampled"] }), "SELECT count(*) AS 'n' FROM Log SINCE 1 hour ago");
+test("execute_nrql preserves New Relic messages before the data and reports the window", async () => {
+  const provider = nrql({ window: { begin: 1_700_000_000_000, end: 1_700_003_600_000 }, messages: ["Results are sampled"] });
+  const { execute_nrql } = createNewRelicDirectTools(provider).tools as Record<string, any>;
+  const output = await execute_nrql.execute({ query: "SELECT count(*) AS 'n' FROM Log SINCE 1 hour ago" }, {});
+  const text = execute_nrql.toModelOutput({ output }).value;
   assert.match(text, /\nWindow: .+ to .+/);
-  assert.match(text, /\nNew Relic: Results are sampled$/);
+  assert.match(text, /^<tool_result>\nNew Relic: Results are sampled\n/);
 });
 
 test("execute_nrql notes a missing SINCE when no window is known", async () => {
@@ -180,7 +183,7 @@ test("the model reads issues as a table with open issues first, under the result
   assert.equal(out.issues[0].issueId, "open1");
   assert.equal(out.issues.length, 401);
   const text: string = tools.list_nr_issues.toModelOutput({ output: out }).value;
-  assert.match(text, /^<tool_result>\nissueId,state,/);
+  assert.match(text, /^<tool_result>\nAll rows share .*"conditionName":"C".*\nissueId,state,/);
   assert.match(text, /\nopen1,ACTIVATED,Open,/);
   assert.match(text, /Showing \d+ of 401 rows: the rest do not fit the 30000-character result cap/);
   assert.match(text, /Covers the last 6 hours\. Open issues first, newest first\.\nMore issues exist than were read/);
@@ -290,4 +293,24 @@ test("an entity-scoped lookup excludes lookalikes and keeps the page limitation"
   assert.match(text, /No explicit entity matches/);
   assert.match(text, /Do not infer absence/);
   assert.doesNotMatch(text, /demo-orders/);
+});
+
+test("issue page 11 is available with either continuation or an explicit override", async () => {
+  const { NerdGraphClient } = await import("./nerdgraph.client.js");
+  const client = new NerdGraphClient("", "");
+  const windows = new Set<string>();
+  Object.assign(client, { graphql: async (_: string, { cursor, tw }: { cursor: string; tw: unknown }) => {
+    windows.add(JSON.stringify(tw));
+    const n = Number(cursor) + 1;
+    return { data: { actor: { account: { aiIssues: { issues: { issues: [{ issueId: String(n) }], nextCursor: n < 11 ? String(n) : null } } } } } };
+  } });
+  const t = buildNewRelicIssueTools(stub({ aiIssuesPage: client.aiIssuesPage.bind(client) })).list_nr_issues as any;
+  const first = await t.execute({}, {});
+  assert.equal(first.issues.length, 10);
+  assert.match(t.toModelOutput({ output: first }).value, /"cursor":"10"/);
+  const last = await t.execute({ continuation: first.continuation }, {});
+  assert.equal(last.issues[0].issueId, "11");
+  assert.equal(last.truncated, false);
+  assert.equal(windows.size, 1);
+  assert.equal((await t.execute({ pages: 11 }, {})).issues.length, 11);
 });

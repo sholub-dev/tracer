@@ -1,4 +1,4 @@
-type Callback = (part: Record<string, unknown>) => void;
+type Callback = (part: Record<string, unknown>, cursor: string) => void;
 
 /**
  * Minimal pub/sub with ordered replay buffer.
@@ -6,7 +6,35 @@ type Callback = (part: Record<string, unknown>) => void;
  */
 export class StreamBroadcaster {
   private buffer: Record<string, unknown>[] = [];
+  private generation = crypto.randomUUID();
   private marked = 0;
+  private phaseLabel = "";
+
+  phase(label: string) {
+    if (label === this.phaseLabel) return;
+    this.phaseLabel = label;
+    this.emit({ type: "data-phase", transient: true, data: label });
+  }
+
+  // The last entry can still grow through delta merging. The cursor includes its acknowledged character count.
+  private cursor(end: number) {
+    const tail = this.buffer[end - 1]?.delta;
+    return this.generation + ":" + end + ":" + (typeof tail === "string" ? tail.length : 0);
+  }
+
+  private position(cursor: string) {
+    const [generation, index, chars] = cursor.split(":");
+    const end = Number(index), length = Number(chars);
+    if (generation !== this.generation || !Number.isSafeInteger(end) || end < 1 || end > this.buffer.length) return;
+    const delta = this.buffer[end - 1].delta;
+    const total = typeof delta === "string" ? delta.length : 0;
+    if (Number.isSafeInteger(length) && length >= 0 && length <= total) return { end, length, total };
+  }
+
+  accepts(cursor: string) {
+    return !!this.position(cursor);
+  }
+
   private subscribers = new Set<Callback>();
   private doneCallbacks = new Set<() => void>();
   private _done = false;
@@ -33,12 +61,14 @@ export class StreamBroadcaster {
   rewind(part: Record<string, unknown>): void {
     if (this._done || this.buffer.length === this.marked) return;
     this.buffer.length = this.marked;
+    this.generation = crypto.randomUUID();
+    this.phaseLabel = "";
     this.send(part);
   }
 
   private send(part: Record<string, unknown>): void {
     for (const cb of this.subscribers) {
-      try { cb(part); } catch (err) { console.warn("[StreamBroadcaster] subscriber error:", err); }
+      try { cb(part, this.cursor(this.buffer.length)); } catch (err) { console.warn("[StreamBroadcaster] subscriber error:", err); }
     }
   }
 
@@ -47,7 +77,7 @@ export class StreamBroadcaster {
   private bufferPart(part: Record<string, unknown>): void {
     const last = this.buffer[this.buffer.length - 1];
     if (
-      last
+      last && this.buffer.length > this.marked
       && (part.type === "text-delta" || part.type === "reasoning-delta")
       && last.type === part.type
       && last.id === part.id
@@ -61,10 +91,13 @@ export class StreamBroadcaster {
   }
 
   /** Subscribe to parts. Replays buffer immediately, then delivers live events. Returns unsubscribe fn. */
-  subscribe(cb: Callback): () => void {
-    // Replay buffered parts
-    for (const part of this.buffer) {
-      try { cb(part); } catch (err) { console.warn("[StreamBroadcaster] replay error:", err); }
+  subscribe(cb: Callback, cursor = ""): () => void {
+    const position = this.position(cursor);
+    const start = position ? position.end - Number(position.total > position.length) : 0;
+    for (let i = start; i < this.buffer.length; i++) {
+      const original = this.buffer[i];
+      const part = position && i === position.end - 1 ? { ...original, delta: String(original.delta).slice(position.length) } : original;
+      try { cb(part, this.cursor(i + 1)); } catch (err) { console.warn("[StreamBroadcaster] replay error:", err); }
     }
 
     if (this._done) {

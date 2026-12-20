@@ -8,7 +8,7 @@ export function IconButton({ label, side, variant = "ghost", size = "icon-sm", .
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Button aria-label={label} variant={variant} size={size} {...props} />
+        <Button type="button" aria-label={label} variant={variant} size={size} {...props} />
       </TooltipTrigger>
       <TooltipContent side={side}>{label}</TooltipContent>
     </Tooltip>

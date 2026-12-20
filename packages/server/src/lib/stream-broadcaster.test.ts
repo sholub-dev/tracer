@@ -58,3 +58,24 @@ test("live subscribers get original parts and already-delivered objects are neve
   b.subscribe((p) => replay.push(p));
   assert.deepEqual(replay[1], { type: "text-delta", id: "t1", delta: "Hello world" });
 });
+
+test("a cursor resumes inside a merged delta and cannot cross a retry or another run", () => {
+  const bus = new StreamBroadcaster();
+  let cursor = "";
+  const off = bus.subscribe((_, at) => { cursor = at; });
+  bus.emit({ type: "start-step" });
+  bus.mark();
+  const delta = (delta: string) => ({ type: "text-delta", id: "a", delta });
+  bus.emit(delta("one"));
+  off();
+  bus.emit(delta(" two"));
+  bus.emit({ type: "text-end", id: "a" });
+  const replay: unknown[] = [];
+  bus.subscribe(part => replay.push(part), cursor)();
+  assert.deepEqual([...replay], [delta(" two"), { type: "text-end", id: "a" }]);
+  assert.equal(new StreamBroadcaster().accepts(cursor), false);
+  bus.rewind({ type: "reset-step" });
+  assert.equal(bus.accepts(cursor), false);
+  bus.subscribe(part => replay.push(part), cursor)();
+  assert.deepEqual(replay.slice(2), [{ type: "start-step" }]);
+});
